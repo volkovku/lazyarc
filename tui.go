@@ -14,11 +14,13 @@ import (
 const (
 	detailView = "detail"
 	footerView = "footer"
+	dialogView = "dialog"
 	promptView = "prompt"
 	prTitle    = "Pull request"
 )
 
 var roundedFrameRunes = []rune{'─', '│', '╭', '╮', '╰', '╯'}
+var previewTitles = [paneCount]string{"Working tree", "Diff", "Branch history", "Commit details", "Stash changes"}
 
 const (
 	redSGR     = "31"
@@ -39,8 +41,9 @@ type app struct {
 	cancelPreview               context.CancelFunc
 	detailScroll                int
 	busy                        bool
-	prompt                      string
+	promptTitle, promptBody     string
 	submit                      func(string)
+	promptInput                 bool
 	resetMenu                   bool
 	cancelRefresh               context.CancelFunc
 	loading                     [paneCount]bool
@@ -55,6 +58,7 @@ func (a *app) ready() bool {
 
 func (a *app) configure() {
 	a.gui.Highlight = true
+	a.gui.ShowListFooter = true
 	a.gui.SelFgColor = gocui.ColorGreen | gocui.AttrBold
 	a.gui.SelFrameColor = a.gui.SelFgColor
 	a.gui.SetManagerFunc(a.layout)
@@ -73,7 +77,7 @@ func (a *app) refreshPreview() {
 		a.cancelPreview()
 	}
 	pane, row := a.pane, a.current()
-	a.detail, a.detailTitle, a.detailScroll = "", paneTitles[pane], 0
+	a.detail, a.detailTitle, a.detailScroll = "", previewTitles[pane], 0
 	if a.loading[pane] {
 		a.detail = "Loading…"
 		return
@@ -284,14 +288,14 @@ func (a *app) refresh() {
 				}
 				a.rows[pane], a.loading[pane], a.loadErrors[pane] = rows, false, err
 				a.redrawRows[pane] = true
-				if pane == a.pane && a.detailTitle == paneTitles[pane] {
+				if pane == a.pane && a.detailTitle == previewTitles[pane] {
 					a.refreshPreview()
 				}
 				return nil
 			})
 		}()
 	}
-	if a.detailTitle == "" || a.detailTitle == paneTitles[a.pane] {
+	if a.detailTitle == "" || a.detailTitle == previewTitles[a.pane] {
 		a.refreshPreview()
 	}
 }
@@ -432,30 +436,73 @@ func (a *app) layout(g *gocui.Gui) error {
 	detail.ClampOriginXToContent()
 
 	footer, _ := g.SetView(footerView, 0, h-3, w-1, h, 0)
-	promptVisible := a.submit != nil || a.resetMenu
-	footer.Visible, footer.Frame = !promptVisible, false
+	footer.Visible, footer.Frame = true, false
 	footer.SetContent(a.footer())
 
-	prompt, _ := g.SetView(promptView, 0, h-3, w-1, h-1, 0)
-	prompt.Visible, prompt.Editable, prompt.Title = promptVisible, !a.resetMenu, a.prompt
-	prompt.FrameRunes = roundedFrameRunes
-	if a.resetMenu {
-		prompt.Title = "Reset files · Esc cancel"
-		prompt.SetContent("x all · h tracked · c untracked")
+	a.layoutDialog(g, w, h)
+	return a.setFocus()
+}
+
+func (a *app) layoutDialog(g *gocui.Gui, w, h int) {
+	active := a.submit != nil || a.resetMenu
+	width := min(w-4, 66)
+	left := (w - width) / 2
+	right := left + width - 1
+	top, bottom := 0, 2
+	if previous, err := g.View(dialogView); err == nil {
+		_, top, _, bottom = previous.Dimensions()
 	}
+	dialog, _ := g.SetView(dialogView, left, top, right, bottom, 0)
+	dialog.Visible, dialog.Wrap = active, true
+	dialog.FrameRunes = roundedFrameRunes
+	input := a.submit != nil && a.promptInput
+	if active {
+		body := a.promptBody
+		dialog.Title, dialog.Footer = a.promptTitle, "Enter confirm · Esc cancel"
+		switch {
+		case a.resetMenu:
+			dialog.Title, dialog.Footer = "Reset files", "Esc cancel"
+			body = "x  Discard all changes\nh  Reset tracked files\nc  Delete untracked files"
+		case input:
+			dialog.Footer = "Enter submit · Esc cancel"
+		}
+		if body == "" {
+			dialog.SetContent(" ")
+		} else {
+			dialog.SetContent("\n" + body)
+		}
+		rows := len(dialog.ViewBufferLines())
+		height := max(5, rows+3)
+		switch {
+		case input && body == "":
+			height = 3
+		case input:
+			height++
+		}
+		height = min(height, h-4)
+		top = (h - height) / 2
+		bottom = top + height - 1
+		g.SetView(dialogView, left, top, right, bottom, 0)
+		dialog.SetOriginY(min(dialog.OriginY(), max(0, rows-dialog.InnerHeight())))
+	}
+
+	prompt, _ := g.SetView(promptView, left, bottom-2, right, bottom, 0)
+	prompt.Visible, prompt.Editable, prompt.Frame = input, true, false
+	prompt.ParentView = dialog
 	prompt.OnPaste = func(text string) error {
 		prompt.TextArea.TypeString(text)
 		return nil
 	}
-	g.Cursor = a.submit != nil
-	return a.setFocus()
+	g.Cursor = input
 }
 
 func (a *app) setFocus() error {
 	focus := paneTitles[a.pane]
 	switch {
-	case a.submit != nil || a.resetMenu:
+	case a.submit != nil && a.promptInput:
 		focus = promptView
+	case a.submit != nil || a.resetMenu:
+		focus = dialogView
 	case a.detailFocused:
 		focus = detailView
 	}
@@ -479,7 +526,7 @@ func (a *app) footer() string {
 
 func (a *app) focus(pane int) {
 	a.detailFocused = false
-	if a.pane != pane || a.detailTitle != paneTitles[pane] {
+	if a.pane != pane || a.detailTitle != previewTitles[pane] {
 		a.pane = pane
 		a.refreshPreview()
 	}
@@ -497,41 +544,46 @@ func (a *app) move(delta int) {
 	}
 }
 
-func (a *app) ask(title string, submit func(string)) {
+func (a *app) ask(title, body string, input bool, submit func(string)) {
 	if a.busy {
 		return
 	}
-	view, err := a.gui.View(promptView)
+	dialog, err := a.gui.View(dialogView)
 	if err != nil {
 		return
 	}
-	view.ClearTextArea()
-	view.Editable = true
-	view.SetOrigin(0, 0)
-	view.SetCursor(0, 0)
+	dialog.SetOriginY(0)
+	if input {
+		prompt, err := a.gui.View(promptView)
+		if err != nil {
+			return
+		}
+		prompt.ClearTextArea()
+	}
 	a.resetMenu = false
-	a.prompt, a.submit = title, submit
+	a.promptTitle, a.promptBody = title, body
+	a.promptInput, a.submit = input, submit
 	_ = a.setFocus()
 }
 
-func (a *app) confirm(question string, args ...string) {
-	a.ask(question+" · Enter confirm · Esc cancel", func(string) { a.operate(args...) })
+func (a *app) confirm(title, body string, args ...string) {
+	a.ask(title, body, false, func(string) { a.operate(args...) })
 }
 
 func (a *app) openResetMenu() {
-	view, err := a.gui.View(promptView)
+	dialog, err := a.gui.View(dialogView)
 	if err != nil {
 		return
 	}
 	a.resetMenu = true
-	view.Editable = false
+	dialog.SetOriginY(0)
 	_ = a.setFocus()
 }
 
 func (a *app) bindKeys() {
 	g := a.gui
 	bind := func(key gocui.Key, handler func() error) {
-		for _, view := range append(paneTitles[:], detailView, "small") {
+		for _, view := range append(paneTitles[:], detailView) {
 			g.SetKeybinding(view, key, func(*gocui.Gui, *gocui.View) error { return handler() })
 		}
 	}
@@ -549,6 +601,9 @@ func (a *app) bindKeys() {
 	}
 	bind(gocui.NewKeyRune('q'), quit)
 	bind(gocui.NewKeyStrMod("c", gocui.ModCtrl), quit)
+	for _, key := range []gocui.Key{gocui.NewKeyRune('q'), gocui.NewKeyStrMod("c", gocui.ModCtrl)} {
+		g.SetKeybinding("small", key, func(*gocui.Gui, *gocui.View) error { return quit() })
+	}
 
 	for pane := range paneTitles {
 		action(rune('1'+pane), func() { a.focus(pane) })
@@ -565,9 +620,9 @@ func (a *app) bindKeys() {
 	special(gocui.KeyEsc, func() { a.detailFocused = false; a.refreshPreview() })
 	action('r', func() { a.operate() })
 	action('f', func() { a.operate("fetch") })
-	action('p', func() { a.confirm("Pull current branch?", "pull", "--ff-only") })
-	action('P', func() { a.confirm("Push current branch?", "push") })
-	action('U', func() { a.confirm("Update current PR from trunk?", "up") })
+	action('p', func() { a.confirm("Pull current branch?", "", "pull", "--ff-only") })
+	action('P', func() { a.confirm("Push current branch?", "", "push") })
+	action('U', func() { a.confirm("Update current PR from trunk?", "", "up") })
 	action('H', func() {
 		if view, err := g.View(detailView); err == nil {
 			view.ScrollLeft(8)
@@ -581,7 +636,7 @@ func (a *app) bindKeys() {
 	action('?', a.help)
 	action('c', func() {
 		if a.pane == filesPane && a.ready() {
-			a.ask("Commit message", func(message string) {
+			a.ask("Commit message", "", true, func(message string) {
 				if strings.TrimSpace(message) != "" {
 					a.operate("commit", "-m", message)
 				}
@@ -590,14 +645,14 @@ func (a *app) bindKeys() {
 	})
 	action('s', func() {
 		if a.pane == filesPane && a.ready() {
-			a.ask("Stash message (optional)", func(message string) {
+			a.ask("Stash message (optional)", "", true, func(message string) {
 				a.operate("stash", "push", "-u", "-m", message)
 			})
 		}
 	})
 	action('n', func() {
 		if a.pane == branchesPane {
-			a.ask("New branch", func(name string) {
+			a.ask("New branch name", "", true, func(name string) {
 				if name != "" && !strings.HasPrefix(name, "-") && strings.IndexFunc(name, func(r rune) bool { return r <= ' ' }) < 0 {
 					a.operate("checkout", "-b", name)
 				} else {
@@ -608,7 +663,7 @@ func (a *app) bindKeys() {
 	})
 	action('o', func() {
 		if a.pane == branchesPane {
-			a.ask("Create PR from current branch (pushes commits)", func(message string) {
+			a.ask("Create PR", "Pushes commits from the current branch.", true, func(message string) {
 				if strings.TrimSpace(message) == "" {
 					a.notice = "Enter a PR message"
 					return
@@ -619,7 +674,7 @@ func (a *app) bindKeys() {
 	})
 	action('g', func() {
 		if row := a.current(); a.ready() && a.pane == stashPane && row.id != "" {
-			a.confirm("Pop selected stash?", "stash", "pop", "--index", "--", row.id)
+			a.confirm("Pop stash?", rowText(row.label), "stash", "pop", "--index", "--", row.id)
 		}
 	})
 	action('d', func() {
@@ -630,14 +685,14 @@ func (a *app) bindKeys() {
 		switch a.pane {
 		case filesPane:
 			if row.untracked {
-				a.confirm("Delete "+rowText(row.id)+"?", "clean", "--", row.id)
+				a.confirm("Delete file?", rowText(row.id), "clean", "--", row.id)
 			} else {
-				a.confirm("Delete and stage removal of "+rowText(row.id)+"?", "rm", "-f", "--", row.id)
+				a.confirm("Delete tracked file?", rowText(row.id)+"\n\nUpdates the index.", "rm", "-f", "--", row.id)
 			}
 		case branchesPane:
-			a.confirm("Delete "+rowText(row.id)+"?", "branch", "-d", "--", row.id)
+			a.confirm("Delete branch?", rowText(row.id), "branch", "-d", "--", row.id)
 		case stashPane:
-			a.confirm("Drop selected stash?", "stash", "drop", "--", row.id)
+			a.confirm("Drop stash?", rowText(row.label), "stash", "drop", "--", row.id)
 		}
 	})
 	action('D', func() {
@@ -665,7 +720,7 @@ func (a *app) bindKeys() {
 	})
 	action('a', func() {
 		if a.pane == filesPane && a.ready() && len(a.rows[filesPane]) > 0 {
-			a.confirm("Stage all changed and untracked files?", "add", "-A")
+			a.confirm("Stage all changes?", "Includes untracked files.", "add", "-A")
 		}
 	})
 	action('u', func() {
@@ -680,13 +735,13 @@ func (a *app) bindKeys() {
 		}
 		return nil
 	})
-	g.SetKeybinding(promptView, gocui.NewKeyName(gocui.KeyEsc), func(*gocui.Gui, *gocui.View) error {
+	g.SetKeybinding(dialogView, gocui.NewKeyName(gocui.KeyEsc), func(*gocui.Gui, *gocui.View) error {
 		a.submit = nil
 		a.resetMenu = false
 		return a.setFocus()
 	})
 	resetOption := func(key rune, handler func()) {
-		g.SetKeybinding(promptView, gocui.NewKeyRune(key), func(*gocui.Gui, *gocui.View) error {
+		g.SetKeybinding(dialogView, gocui.NewKeyRune(key), func(*gocui.Gui, *gocui.View) error {
 			if a.resetMenu {
 				handler()
 			}
@@ -694,22 +749,34 @@ func (a *app) bindKeys() {
 		})
 	}
 	resetOption('x', func() {
-		a.ask("Discard all changes and delete untracked files? · Enter confirm · Esc cancel", func(string) {
+		a.ask("Discard all changes?", "Deletes untracked files and directories.", false, func(string) {
 			a.runCommands([]string{"reset", "--hard", "HEAD"}, []string{"clean", "-d"})
 		})
 	})
 	resetOption('h', func() {
-		a.confirm("Discard staged and unstaged changes to tracked files?", "reset", "--hard", "HEAD")
+		a.confirm("Reset tracked files?", "Discards staged and unstaged changes.", "reset", "--hard", "HEAD")
 	})
 	resetOption('c', func() {
-		a.confirm("Delete all untracked files and directories?", "clean", "-d")
+		a.confirm("Delete untracked files?", "Includes untracked directories.", "clean", "-d")
 	})
-	g.SetKeybinding(promptView, gocui.NewKeyName(gocui.KeyEnter), func(_ *gocui.Gui, v *gocui.View) error {
+	g.SetKeybinding(dialogView, gocui.NewKeyName(gocui.KeyEnter), func(g *gocui.Gui, _ *gocui.View) error {
 		if submit := a.submit; submit != nil {
+			text := ""
+			if a.promptInput {
+				text = g.CurrentView().TextArea.GetUnwrappedContent()
+			}
 			a.submit = nil
-			submit(v.TextArea.GetUnwrappedContent())
+			submit(text)
 		}
 		return a.setFocus()
+	})
+	g.SetKeybinding(dialogView, gocui.NewKeyName(gocui.KeyPgup), func(_ *gocui.Gui, v *gocui.View) error {
+		v.ScrollUp(v.InnerHeight())
+		return nil
+	})
+	g.SetKeybinding(dialogView, gocui.NewKeyName(gocui.KeyPgdn), func(_ *gocui.Gui, v *gocui.View) error {
+		v.ScrollDown(v.InnerHeight())
+		return nil
 	})
 }
 

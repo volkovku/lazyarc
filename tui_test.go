@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -120,6 +121,84 @@ func TestResetMenuCanBeCancelledFromConfirmation(t *testing.T) {
 	}
 	if a.resetMenu || a.submit != nil || a.busy {
 		t.Fatal("cancelling reset left an active operation")
+	}
+}
+
+func TestDialogsAreCenteredAndWrapTheirMessage(t *testing.T) {
+	for _, size := range []struct {
+		name string
+		w, h int
+	}{
+		{"narrow", 38, 19},
+		{"wide", 101, 28},
+	} {
+		t.Run(size.name, func(t *testing.T) {
+			gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, Width: size.w, Height: size.h})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gui.Close()
+
+			a := &app{gui: gui, pane: filesPane}
+			a.configure()
+			layout := func() {
+				t.Helper()
+				if err := a.layout(gui); err != nil {
+					t.Fatal(err)
+				}
+			}
+			layout()
+			dialog, _ := gui.View(dialogView)
+			prompt, _ := gui.View(promptView)
+			footer, _ := gui.View(footerView)
+			assertCentered := func() {
+				t.Helper()
+				left, top, right, bottom := dialog.Dimensions()
+				if !dialog.Visible || !footer.Visible || left != (size.w-dialog.Width())/2 ||
+					top != (size.h-dialog.Height())/2 || right >= size.w || bottom >= size.h {
+					t.Fatalf("dialog bounds = (%d, %d)–(%d, %d) for terminal %dx%d",
+						left, top, right, bottom, size.w, size.h)
+				}
+			}
+
+			a.openResetMenu()
+			layout()
+			assertCentered()
+			if gui.CurrentView() != dialog || prompt.Visible {
+				t.Fatal("reset menu should focus the dialog")
+			}
+
+			path := strings.Repeat("directory/", 8) + "file.txt?"
+			a.confirm("Delete tracked file?", path+"\n\nUpdates the index.", "rm")
+			layout()
+			assertCentered()
+			rows := dialog.ViewBufferLines()
+			if dialog.Title != "Delete tracked file?" ||
+				len(rows) > dialog.InnerHeight() || !strings.Contains(strings.Join(rows, ""), path) {
+				t.Fatalf("confirmation message was clipped: %q", rows)
+			}
+
+			a.confirm("Push current branch?", "", "push")
+			layout()
+			if dialog.Title != "Push current branch?" || strings.TrimSpace(dialog.Buffer()) != "" {
+				t.Fatalf("push dialog title = %q, body = %q", dialog.Title, dialog.Buffer())
+			}
+
+			a.ask("Commit message", "", true, func(string) {})
+			layout()
+			assertCentered()
+			if dialog.Title != "Commit message" || strings.TrimSpace(dialog.Buffer()) != "" {
+				t.Fatalf("commit dialog title = %q, body = %q", dialog.Title, dialog.Buffer())
+			}
+			if gui.CurrentView() != prompt || !prompt.Visible || prompt.ParentView != dialog {
+				t.Fatal("input should receive focus inside the dialog")
+			}
+			_, dialogTop, _, _ := dialog.Dimensions()
+			_, promptTop, _, _ := prompt.Dimensions()
+			if promptTop != dialogTop || dialog.InnerHeight() != 1 {
+				t.Fatal("commit input should sit immediately below the title")
+			}
+		})
 	}
 }
 
