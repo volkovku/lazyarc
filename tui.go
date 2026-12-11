@@ -14,6 +14,7 @@ const (
 	detailView = "detail"
 	footerView = "footer"
 	promptView = "prompt"
+	prTitle    = "Pull request"
 )
 
 var roundedFrameRunes = []rune{'─', '│', '╭', '╮', '╰', '╯'}
@@ -177,14 +178,14 @@ func (a *app) refresh() {
 				}
 				a.rows[pane], a.loading[pane], a.loadErrors[pane] = rows, false, err
 				a.redrawRows[pane] = true
-				if pane == a.pane && a.detailTitle != "Error" && a.detailTitle != "Keys" {
+				if pane == a.pane && a.detailTitle == paneTitles[pane] {
 					a.refreshPreview()
 				}
 				return nil
 			})
 		}()
 	}
-	if a.detailTitle != "Error" && a.detailTitle != "Keys" {
+	if a.detailTitle == "" || a.detailTitle == paneTitles[a.pane] {
 		a.refreshPreview()
 	}
 }
@@ -216,6 +217,13 @@ func (a *app) operate(args ...string) {
 		out, err := a.repo.output(context.Background(), args...)
 		a.gui.Update(func(*gocui.Gui) error {
 			a.detailTitle = ""
+			if err == nil && len(args) >= 2 && args[0] == "pr" && args[1] == "create" {
+				a.detailTitle, a.detailScroll = prTitle, 0
+				a.detail = terminalText(out)
+				if strings.TrimSpace(out) == "" {
+					a.detail = "Pull request created."
+				}
+			}
 			a.finish(out, err)
 			return nil
 		})
@@ -332,7 +340,7 @@ func (a *app) footer() string {
 	first := [...]string{
 		"r refresh · f fetch · p pull · P push",
 		"space stage/unstage · c commit · Enter hunks · s stash",
-		"space switch · n new branch · d delete",
+		"space switch · n new branch · d delete · o create PR",
 		"0 focus details · PgUp/PgDn scroll",
 		"space apply · g pop · d drop",
 	}
@@ -455,6 +463,17 @@ func (a *app) bindKeys() {
 			})
 		}
 	})
+	action('o', func() {
+		if a.pane == branchesPane {
+			a.ask("Create PR from current branch (pushes commits)", func(message string) {
+				if strings.TrimSpace(message) == "" {
+					a.notice = "Enter a PR message"
+					return
+				}
+				a.operate("pr", "create", "-m", message)
+			})
+		}
+	})
 	action('g', func() {
 		if row := a.current(); a.ready() && a.pane == stashPane && row.id != "" {
 			a.confirm("Pop selected stash?", "stash", "pop", "--index", "--", row.id)
@@ -544,6 +563,7 @@ Files
 Branches
   Space          Check out selected branch
   n / d          Create / delete branch
+  o              Create a PR from the current branch and push its commits
 
 Stash
   Space          Apply with index
