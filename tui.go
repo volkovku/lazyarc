@@ -4,10 +4,15 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/rivo/uniseg"
 
 	"lazyarc/pkg/gocui"
 )
@@ -48,7 +53,8 @@ type app struct {
 	promptTitle, promptBody     string
 	submit                      func(string)
 	promptInput                 bool
-	resetMenu                   bool
+	menu                        []menuItem
+	menuIndex                   int
 	cancelRefresh               context.CancelFunc
 	cancelFilesPoll             context.CancelFunc
 	cancelCommitFiles           context.CancelFunc
@@ -56,7 +62,24 @@ type app struct {
 	loadErrors                  [paneStateCount]error
 	renderedDetail              string
 	redrawRows                  [paneStateCount]bool
+	pathScroll                  *pathScroll
 }
+
+type menuItem struct {
+	key   rune
+	label string
+	run   func()
+}
+
+type pathScroll struct {
+	pane, index, width int
+	row                entry
+	label              string
+	offset             int
+	timer              *time.Timer
+}
+
+func isFilePane(pane int) bool { return pane == filesPane || pane == commitFilesPane }
 
 func (a *app) ready() bool {
 	return !a.busy && !a.loading[a.pane] && a.loadErrors[a.pane] == nil
@@ -539,6 +562,7 @@ func (a *app) layout(g *gocui.Gui) error {
 		view.Visible = false
 	}
 	if w < 38 || h < 19 {
+		a.stopPathScroll()
 		view, _ := g.SetView("small", 0, 0, max(1, w-1), max(1, h-1), 0)
 		view.Visible, view.Frame = true, false
 		view.SetContent("Enlarge terminal")
@@ -547,6 +571,7 @@ func (a *app) layout(g *gocui.Gui) error {
 		return err
 	}
 	left := min(46, max(16, w/3))
+	a.syncPathScroll(left - 2)
 	available := h - 3
 	nextY := 0
 	for slot := range paneCount {
@@ -579,6 +604,9 @@ func (a *app) layout(g *gocui.Gui) error {
 			for i, row := range a.rows[pane] {
 				if i > 0 {
 					list.WriteByte('\n')
+				}
+				if scroll := a.pathScroll; scroll != nil && pane == scroll.pane && i == scroll.index {
+					row.label = scroll.label[scroll.offset:]
 				}
 				list.WriteString(listRow(pane, row))
 			}
@@ -614,7 +642,7 @@ func (a *app) layout(g *gocui.Gui) error {
 }
 
 func (a *app) layoutDialog(g *gocui.Gui, w, h int) {
-	active := a.submit != nil || a.resetMenu
+	active := a.submit != nil || len(a.menu) != 0
 	width := min(w-4, 66)
 	left := (w - width) / 2
 	right := left + width - 1
@@ -624,15 +652,22 @@ func (a *app) layoutDialog(g *gocui.Gui, w, h int) {
 	}
 	dialog, _ := g.SetView(dialogView, left, top, right, bottom, 0)
 	dialog.Visible, dialog.Wrap = active, true
+	dialog.Highlight = len(a.menu) != 0
+	dialog.SelTextColor = gocui.AttrBold
+	dialog.SelBgColor = gocui.ColorBlack
 	dialog.FrameRunes = roundedFrameRunes
 	input := a.submit != nil && a.promptInput
 	if active {
 		body := a.promptBody
 		dialog.Title, dialog.Footer = a.promptTitle, "Enter confirm · Esc cancel"
 		switch {
-		case a.resetMenu:
-			dialog.Title, dialog.Footer = "Reset files", "Esc cancel"
-			body = "x  Discard all changes\nh  Reset tracked files\nc  Delete untracked files"
+		case len(a.menu) != 0:
+			dialog.Footer = "Enter select · Esc cancel"
+			lines := make([]string, 0, len(a.menu))
+			for _, item := range a.menu {
+				lines = append(lines, string(item.key)+"  "+item.label)
+			}
+			body = strings.Join(lines, "\n")
 		case input:
 			dialog.Footer = "Enter submit · Esc cancel"
 		}
@@ -654,6 +689,9 @@ func (a *app) layoutDialog(g *gocui.Gui, w, h int) {
 		bottom = top + height - 1
 		g.SetView(dialogView, left, top, right, bottom, 0)
 		dialog.SetOriginY(min(dialog.OriginY(), max(0, rows-dialog.InnerHeight())))
+		if len(a.menu) != 0 {
+			dialog.SetCursorY(a.menuIndex + 1 - dialog.OriginY())
+		}
 	}
 
 	prompt, _ := g.SetView(promptView, left, bottom-2, right, bottom, 0)
@@ -666,12 +704,77 @@ func (a *app) layoutDialog(g *gocui.Gui, w, h int) {
 	g.Cursor = input
 }
 
+func (a *app) syncPathScroll(width int) {
+	if !isFilePane(a.pane) || a.detailFocused || a.submit != nil || len(a.menu) != 0 || !a.gui.IsFocused() {
+		a.stopPathScroll()
+		return
+	}
+	row, index := a.current(), a.selected[a.pane]
+	if a.pane == filesPane {
+		width -= 3
+	} else if row.changed != "" {
+		width -= 2
+	}
+	if scroll := a.pathScroll; scroll != nil && scroll.pane == a.pane &&
+		scroll.index == index && scroll.row == row && scroll.width == width {
+		return
+	}
+	a.stopPathScroll()
+	label := rowText(row.label)
+	if row.id == "" || width < 1 || uniseg.StringWidth(label) <= width {
+		return
+	}
+	scroll := &pathScroll{pane: a.pane, index: index, width: width, row: row, label: label}
+	a.pathScroll = scroll
+	a.schedulePathScroll(scroll, 700*time.Millisecond)
+}
+
+func (a *app) schedulePathScroll(scroll *pathScroll, delay time.Duration) {
+	scroll.timer = time.AfterFunc(delay, func() {
+		a.gui.UpdateContentOnlyBackground(func(*gocui.Gui) error {
+			if a.pathScroll != scroll {
+				return nil
+			}
+			view, err := a.gui.View(paneTitles[scroll.pane])
+			if err != nil {
+				return err
+			}
+			nextDelay := 140 * time.Millisecond
+			if uniseg.StringWidth(scroll.label[scroll.offset:]) <= scroll.width {
+				scroll.offset = 0
+				nextDelay = 700 * time.Millisecond
+			} else {
+				_, rest, _, _ := uniseg.FirstGraphemeClusterInString(scroll.label[scroll.offset:], -1)
+				scroll.offset = len(scroll.label) - len(rest)
+				if uniseg.StringWidth(rest) <= scroll.width {
+					nextDelay = 700 * time.Millisecond
+				}
+			}
+			row := scroll.row
+			row.label = scroll.label[scroll.offset:]
+			view.OverwriteLines(scroll.index, listRow(scroll.pane, row))
+			a.schedulePathScroll(scroll, nextDelay)
+			return nil
+		})
+	})
+}
+
+func (a *app) stopPathScroll() {
+	if scroll := a.pathScroll; scroll != nil {
+		scroll.timer.Stop()
+		if scroll.offset != 0 {
+			a.redrawRows[scroll.pane] = true
+		}
+		a.pathScroll = nil
+	}
+}
+
 func (a *app) setFocus() error {
 	focus := paneTitles[a.pane]
 	switch {
 	case a.submit != nil && a.promptInput:
 		focus = promptView
-	case a.submit != nil || a.resetMenu:
+	case a.submit != nil || len(a.menu) != 0:
 		focus = dialogView
 	case a.detailFocused:
 		focus = detailView
@@ -682,18 +785,26 @@ func (a *app) setFocus() error {
 
 func (a *app) footer() string {
 	if a.detailFocused {
-		return "j/k lines · Space/b pages · g/G start/end\n/ search · n/N matches · q/Esc back"
+		first := "j/k lines · Space/b pages · g/G start/end"
+		if a.notice != "" {
+			first = rowText(a.notice)
+		}
+		second := "/ search · n/N matches"
+		if isFilePane(a.pane) {
+			second += " · y copy"
+		}
+		return first + "\n" + second + " · q/Esc back"
 	}
 	if a.notice != "" {
 		return rowText(a.notice) + "\n? help · q quit"
 	}
 	first := [...]string{
 		"r refresh · f fetch · p pull · P push · U arc up",
-		"Enter view · e hunks · Space stage · c commit · d delete · D reset",
+		"Enter view · y copy · e hunks · Space stage · c commit · d delete · D reset",
 		"Space checkout · n new · d delete · o PR · ] remotes",
 		"Enter commit files · 0 focus details",
 		"space apply · g pop · d drop",
-		"Enter view patch · Esc back to commits",
+		"Enter view patch · y copy · Esc back to commits",
 		"Space checkout · n new local branch · f fetch · [ local",
 	}
 	return first[a.pane] + "\nTab panels · 1–5 jump · ? help · q quit"
@@ -786,11 +897,12 @@ func (a *app) move(delta int) {
 
 func (a *app) focusDetail() error {
 	a.detailFocused = true
+	a.notice = ""
 	return a.setFocus()
 }
 
 func (a *app) openFilePreview() error {
-	if (a.pane == filesPane || a.pane == commitFilesPane) && a.current().id != "" {
+	if isFilePane(a.pane) && a.current().id != "" {
 		return a.focusDetail()
 	}
 	return nil
@@ -849,12 +961,13 @@ func (a *app) bindDetailKeys() {
 	bind(func(*gocui.View) { a.cyclePane(1) }, specialKey(gocui.KeyTab))
 	bind(func(*gocui.View) { a.cyclePane(-1) }, specialKey(gocui.KeyBacktab))
 	bind(func(*gocui.View) { a.help() }, runeKey('?'))
+	bind(func(*gocui.View) { a.openCopyMenu() }, runeKey('y'))
 }
 
 func (a *app) bindMouse() {
 	g := a.gui
 	g.ShouldHandleMouseEvent = func(view *gocui.View, _ gocui.KeyName) bool {
-		return (a.submit == nil && !a.resetMenu) || view.Name() == dialogView || view.Name() == promptView
+		return (a.submit == nil && len(a.menu) == 0) || view.Name() == dialogView || view.Name() == promptView
 	}
 	bind := func(name string, key gocui.KeyName, handler func(*gocui.View, gocui.ViewMouseBindingOpts)) {
 		g.SetViewClickBinding(&gocui.ViewMouseBinding{
@@ -939,7 +1052,7 @@ func (a *app) ask(title, body string, input bool, submit func(string)) {
 		}
 		prompt.ClearTextArea()
 	}
-	a.resetMenu = false
+	a.menu = nil
 	a.promptTitle, a.promptBody = title, body
 	a.promptInput, a.submit = input, submit
 	_ = a.setFocus()
@@ -949,14 +1062,76 @@ func (a *app) confirm(title, body string, args ...string) {
 	a.ask(title, body, false, func(string) { a.operate(args...) })
 }
 
-func (a *app) openResetMenu() {
+func (a *app) openMenu(title string, items []menuItem) {
 	dialog, err := a.gui.View(dialogView)
 	if err != nil {
 		return
 	}
-	a.resetMenu = true
+	a.menu, a.menuIndex, a.promptTitle = items, 0, title
 	dialog.SetOriginY(0)
 	_ = a.setFocus()
+}
+
+func (a *app) chooseMenuItem(index int) error {
+	if index >= 0 && index < len(a.menu) {
+		run := a.menu[index].run
+		a.menu = nil
+		run()
+	}
+	return a.setFocus()
+}
+
+func (a *app) openResetMenu() {
+	a.openMenu("Reset files", []menuItem{
+		{'x', "Discard all changes", func() {
+			a.ask("Discard all changes?", "Deletes untracked files and directories.", false, func(string) {
+				a.runCommands([]string{"reset", "--hard", "HEAD"}, []string{"clean", "-d"})
+			})
+		}},
+		{'h', "Reset tracked files", func() {
+			a.confirm("Reset tracked files?", "Discards staged and unstaged changes.", "reset", "--hard", "HEAD")
+		}},
+		{'c', "Delete untracked files", func() {
+			a.confirm("Delete untracked files?", "Includes untracked directories.", "clean", "-d")
+		}},
+	})
+}
+
+func (a *app) openCopyMenu() {
+	path := a.current().id
+	if !isFilePane(a.pane) || path == "" {
+		return
+	}
+	nativePath := filepath.FromSlash(path)
+	a.openMenu("Copy to clipboard", []menuItem{
+		{'n', "File name", func() { a.copyText(filepath.Base(nativePath)) }},
+		{'p', "Relative path", func() { a.copyText(path) }},
+		{'P', "Absolute path", func() { a.copyText(filepath.Join(a.repo.dir, nativePath)) }},
+	})
+}
+
+func (a *app) copyText(text string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var command []string
+	switch {
+	case runtime.GOOS == "darwin":
+		command = []string{"pbcopy"}
+	case os.Getenv("WAYLAND_DISPLAY") != "":
+		command = []string{"wl-copy"}
+	case os.Getenv("DISPLAY") != "":
+		command = []string{"xclip", "-selection", "clipboard"}
+	}
+	if len(command) != 0 {
+		cmd := exec.CommandContext(ctx, command[0], command[1:]...)
+		cmd.Stdin = strings.NewReader(text)
+		if cmd.Run() == nil {
+			a.notice = "Copied to clipboard"
+			return
+		}
+	}
+	gocui.Screen.SetClipboard([]byte(text))
+	a.notice = "Sent to terminal clipboard"
 }
 
 func (a *app) bindKeys() {
@@ -1052,6 +1227,7 @@ func (a *app) bindKeys() {
 		}
 	})
 	action('?', a.help)
+	action('y', a.openCopyMenu)
 	action('c', func() {
 		if a.pane == filesPane && a.ready() {
 			a.ask("Commit message", "", true, func(message string) {
@@ -1169,51 +1345,54 @@ func (a *app) bindKeys() {
 	})
 	g.SetKeybinding(dialogView, gocui.NewKeyName(gocui.KeyEsc), func(*gocui.Gui, *gocui.View) error {
 		a.submit = nil
-		a.resetMenu = false
+		a.menu = nil
 		return a.setFocus()
 	})
-	resetOptions := []struct {
-		key rune
-		run func()
-	}{
-		{'x', func() {
-			a.ask("Discard all changes?", "Deletes untracked files and directories.", false, func(string) {
-				a.runCommands([]string{"reset", "--hard", "HEAD"}, []string{"clean", "-d"})
-			})
-		}},
-		{'h', func() {
-			a.confirm("Reset tracked files?", "Discards staged and unstaged changes.", "reset", "--hard", "HEAD")
-		}},
-		{'c', func() {
-			a.confirm("Delete untracked files?", "Includes untracked directories.", "clean", "-d")
-		}},
-	}
-	for _, option := range resetOptions {
-		g.SetKeybinding(dialogView, gocui.NewKeyRune(option.key), func(*gocui.Gui, *gocui.View) error {
-			if a.resetMenu {
-				option.run()
+	for _, key := range "xhcnpP" {
+		g.SetKeybinding(dialogView, gocui.NewKeyRune(key), func(*gocui.Gui, *gocui.View) error {
+			for i, item := range a.menu {
+				if item.key == key {
+					return a.chooseMenuItem(i)
+				}
 			}
 			return nil
 		})
 	}
+	g.SetKeybinding(dialogView, gocui.NewKeyName(gocui.KeyArrowUp), func(*gocui.Gui, *gocui.View) error {
+		if len(a.menu) == 0 {
+			return gocui.ErrKeybindingNotHandled
+		}
+		a.menuIndex = max(0, a.menuIndex-1)
+		return nil
+	})
+	g.SetKeybinding(dialogView, gocui.NewKeyName(gocui.KeyArrowDown), func(*gocui.Gui, *gocui.View) error {
+		if len(a.menu) == 0 {
+			return gocui.ErrKeybindingNotHandled
+		}
+		a.menuIndex = min(len(a.menu)-1, a.menuIndex+1)
+		return nil
+	})
 	g.SetViewClickBinding(&gocui.ViewMouseBinding{
 		ViewName: dialogView,
 		Key:      gocui.MouseLeft,
 		Handler: func(opts gocui.ViewMouseBindingOpts) error {
 			// The first content row of a dialog is padding.
-			if a.resetMenu && opts.X >= 0 && opts.Y >= 1 && opts.Y <= len(resetOptions) {
+			if opts.X >= 0 && opts.Y >= 1 && opts.Y <= len(a.menu) {
 				dialog, err := g.View(dialogView)
 				if err != nil {
 					return err
 				}
 				if opts.X < dialog.InnerWidth() {
-					resetOptions[opts.Y-1].run()
+					return a.chooseMenuItem(opts.Y - 1)
 				}
 			}
 			return nil
 		},
 	})
 	g.SetKeybinding(dialogView, gocui.NewKeyName(gocui.KeyEnter), func(g *gocui.Gui, _ *gocui.View) error {
+		if len(a.menu) != 0 {
+			return a.chooseMenuItem(a.menuIndex)
+		}
 		if submit := a.submit; submit != nil {
 			text := ""
 			if a.promptInput {
@@ -1252,6 +1431,7 @@ q / Ctrl+C       Quit
 Files
   Space          Stage unstaged changes or unstage indexed file
   Enter or click Open the selected file in the preview
+  y              Copy the file name or path
   e              Run arc add -p for the selected file
   a / u          Stage all / unstage selected file
   c              Commit the index
@@ -1273,6 +1453,7 @@ Remote branches
 Commits
   Enter          Browse files changed by the selected commit
   Enter or click Open the selected file in the preview
+  y              Copy the selected file name or path
   Esc            Return from the file list to commits
 
 Preview
@@ -1281,6 +1462,7 @@ Preview
   d / u          Half a page down / up
   g / G          Start / end
   /, n, N        Search / next / previous match
+  y              Copy the selected file name or path
   q / Esc        Return to the list
 
 Stash

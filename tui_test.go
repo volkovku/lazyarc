@@ -72,6 +72,73 @@ printf '%s\n' '{"status":{"untracked":[{"path":"a.txt","status":"untracked"}],"c
 	}
 }
 
+func TestSelectedFilePathScrollsWithoutMovingOtherRows(t *testing.T) {
+	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, Width: 80, Height: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gui.Close()
+	a := &app{gui: gui, pane: filesPane}
+	defer a.stopPathScroll()
+	const path = "е\u0301/long/directory/with/a/long/file.txt"
+	a.rows[filesPane] = []entry{
+		{id: path, label: path, changed: "M"},
+		{id: "short.txt", label: "short.txt", changed: "M"},
+	}
+	a.redrawRows[filesPane] = true
+	a.configure()
+	if err := a.layout(gui); err != nil {
+		t.Fatal(err)
+	}
+	files, _ := gui.View(paneTitles[filesPane])
+	if a.pathScroll == nil {
+		t.Fatal("expected long path to scroll")
+	}
+	a.pathScroll.timer.Stop()
+	a.schedulePathScroll(a.pathScroll, 0)
+	gui.Update(func(*gocui.Gui) error {
+		// Check after the timer's event, including the first grapheme's accent.
+		deadline := time.AfterFunc(5*time.Second, func() {
+			gui.Update(func(*gocui.Gui) error { return errors.New("path did not scroll") })
+		})
+		go func() {
+			ticker := time.NewTicker(5 * time.Millisecond)
+			defer ticker.Stop()
+			defer deadline.Stop()
+			for {
+				select {
+				case <-gui.LoopExited():
+					return
+				case <-ticker.C:
+					gui.UpdateContentOnlyBackground(func(*gocui.Gui) error {
+						if a.pathScroll.offset == 0 {
+							return nil
+						}
+						rows := files.BufferLines()
+						if rows[0] != " M /long/directory/with/a/long/file.txt" || rows[1] != " M short.txt" {
+							return errors.New("the animation should move only the selected path by one grapheme")
+						}
+						if err := a.focusDetail(); err != nil {
+							return err
+						}
+						if err := a.layout(gui); err != nil {
+							return err
+						}
+						if a.pathScroll != nil || files.BufferLines()[0] != " M "+path {
+							return errors.New("leaving the list should restore the complete path")
+						}
+						return gocui.ErrQuit
+					})
+				}
+			}
+		}()
+		return nil
+	})
+	if err := gui.MainLoop(); !errors.Is(err, gocui.ErrQuit) {
+		t.Fatal(err)
+	}
+}
+
 func TestHelpAndQuitKeys(t *testing.T) {
 	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, PlayRecording: true, Width: 80, Height: 24})
 	if err != nil {
@@ -412,7 +479,7 @@ func TestMouseNavigationAndDialogs(t *testing.T) {
 		click(dialogX+2, dialogY+2)
 		var inputX, inputY int
 		if !check(func() error {
-			if a.pane != filesPane || a.resetMenu || a.submit == nil || a.busy || a.promptTitle != "Discard all changes?" {
+			if a.pane != filesPane || len(a.menu) != 0 || a.submit == nil || a.busy || a.promptTitle != "Discard all changes?" {
 				return errors.New("the dialog should block clicks behind it and open confirmation when an option is clicked")
 			}
 			a.ask("Commit message", "", true, func(string) {})
@@ -495,7 +562,7 @@ func TestResetMenuCanBeCancelledFromConfirmation(t *testing.T) {
 		send(tcell.KeyRune, "x")
 		confirmation := make(chan bool, 1)
 		gui.Update(func(*gocui.Gui) error {
-			ready := !a.resetMenu && a.submit != nil && !a.busy
+			ready := len(a.menu) == 0 && a.submit != nil && !a.busy
 			confirmation <- ready
 			if !ready {
 				return errors.New("expected the reset confirmation to be open")
@@ -511,7 +578,7 @@ func TestResetMenuCanBeCancelledFromConfirmation(t *testing.T) {
 	if err := gui.MainLoop(); !errors.Is(err, gocui.ErrQuit) {
 		t.Fatal(err)
 	}
-	if a.resetMenu || a.submit != nil || a.busy {
+	if len(a.menu) != 0 || a.submit != nil || a.busy {
 		t.Fatal("cancelling reset left an active operation")
 	}
 }
