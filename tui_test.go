@@ -189,6 +189,47 @@ esac
 		if !waitForPatch("deleted file.txt") {
 			return
 		}
+		checkFocus := func() bool {
+			focused := make(chan bool, 1)
+			gui.Update(func(*gocui.Gui) error {
+				ok := a.detailFocused && gui.CurrentView().Name() == detailView
+				focused <- ok
+				if !ok {
+					return errors.New("opening a file should focus the selected patch")
+				}
+				return nil
+			})
+			return <-focused
+		}
+		send(tcell.KeyEnter, "")
+		if !checkFocus() {
+			return
+		}
+		send(tcell.KeyRune, "q")
+		coords := make(chan [2]int, 1)
+		gui.Update(func(*gocui.Gui) error {
+			files, err := gui.View(paneTitles[commitFilesPane])
+			if err != nil {
+				close(coords)
+				return err
+			}
+			x, y, _, _ := files.Dimensions()
+			coords <- [2]int{x + 1, y + 1}
+			return nil
+		})
+		pos, ok := <-coords
+		if !ok {
+			return
+		}
+		for _, button := range []tcell.ButtonMask{tcell.Button1, tcell.ButtonNone} {
+			ev := tcell.NewEventMouse(pos[0], pos[1], button, tcell.ModNone)
+			gui.ReplayMouseEvent(gocui.NewTcellMouseEventWrapper(ev))
+			gui.WaitUntilIdle()
+		}
+		if !waitForPatch("added.txt") || !checkFocus() {
+			return
+		}
+		send(tcell.KeyEsc, "")
 		send(tcell.KeyEsc, "")
 		send(tcell.KeyRune, "q")
 	}()
@@ -197,6 +238,91 @@ esac
 	}
 	if a.pane != commitsPane || a.selected[commitsPane] != 1 || a.commit.id != "" {
 		t.Fatal("Esc should return to the same commit")
+	}
+}
+
+func TestDetailPager(t *testing.T) {
+	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, PlayRecording: true, Width: 80, Height: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gui.Close()
+	a := &app{gui: gui, pane: filesPane}
+	a.rows[filesPane] = []entry{{id: "working.txt", changed: "M"}}
+	a.detail = strings.Repeat("line\n", 25) + "needle\n" + strings.Repeat("line\n", 25) +
+		"needle\n" + strings.Repeat("line\n", 25)
+	a.configure()
+	if err := a.layout(gui); err != nil {
+		t.Fatal(err)
+	}
+	view, _ := gui.View(detailView)
+
+	timeout := time.AfterFunc(5*time.Second, func() {
+		gui.Update(func(*gocui.Gui) error { return errors.New("preview test timed out") })
+	})
+	defer timeout.Stop()
+	go func() {
+		send := func(key tcell.Key, text string) {
+			ev := gocui.NewTcellKeyEventWrapper(tcell.NewEventKey(key, text, tcell.ModNone))
+			gui.WaitUntilDone(gui.ReplayKeyEvent(ev))
+		}
+		check := func(message string, ok func() bool) bool {
+			result := make(chan bool, 1)
+			gui.Update(func(*gocui.Gui) error {
+				passed := ok()
+				result <- passed
+				if !passed {
+					return errors.New(message)
+				}
+				return nil
+			})
+			return <-result
+		}
+		send(tcell.KeyEnter, "")
+		if !check("Enter in Files should focus the preview", func() bool {
+			return a.detailFocused && gui.CurrentView().Name() == detailView
+		}) {
+			return
+		}
+		send(tcell.KeyRune, " ")
+		if !check("Space should page down in the preview", func() bool { return a.detailScroll == view.InnerHeight()-1 }) {
+			return
+		}
+		send(tcell.KeyRune, "G")
+		if !check("G should show the last page", func() bool { return view.OriginY() == view.ViewLinesHeight()-view.InnerHeight() }) {
+			return
+		}
+		send(tcell.KeyRune, "g")
+		if !check("g should return to the start", func() bool { return view.OriginY() == 0 }) {
+			return
+		}
+		send(tcell.KeyRune, "/")
+		for _, ch := range "needle" {
+			send(tcell.KeyRune, string(ch))
+		}
+		send(tcell.KeyEnter, "")
+		if !check("/ should show the first match", func() bool { return view.Subtitle == "1/2" && a.detailScroll > 0 }) {
+			return
+		}
+		send(tcell.KeyRune, "n")
+		if !check("n should show the second match", func() bool { return view.Subtitle == "2/2" }) {
+			return
+		}
+		send(tcell.KeyRune, "N")
+		if !check("N should return to the first match", func() bool { return view.Subtitle == "1/2" }) {
+			return
+		}
+		send(tcell.KeyRune, "q")
+		if !check("q should return to the list and clear search", func() bool {
+			return !a.detailFocused && !view.IsSearching() && gui.CurrentView().Name() == paneTitles[filesPane]
+		}) {
+			return
+		}
+		send(tcell.KeyRune, "q")
+	}()
+
+	if err := gui.MainLoop(); !errors.Is(err, gocui.ErrQuit) {
+		t.Fatal(err)
 	}
 }
 
@@ -260,8 +386,8 @@ func TestMouseNavigationAndDialogs(t *testing.T) {
 		}
 		click(fileX+2, fileY+2)
 		if !check(func() error {
-			if a.pane != filesPane || a.selected[filesPane] != 4 {
-				return errors.New("click should select the correct row in the scrolled list")
+			if a.pane != filesPane || a.selected[filesPane] != 4 || !a.detailFocused {
+				return errors.New("click should open the correct file from the scrolled list")
 			}
 			a.detail = strings.Repeat("a preview line\n", 30)
 			return a.layout(gui)

@@ -66,8 +66,23 @@ func (a *app) configure() {
 	a.gui.ShowListFooter = true
 	a.gui.SelFgColor = gocui.ColorGreen | gocui.AttrBold
 	a.gui.SelFrameColor = a.gui.SelFgColor
+	a.gui.SearchEscapeKeys = nil
+	a.gui.SetOnSelectSearchResultFunc(func(view *gocui.View, _ int) {
+		if view.Name() == detailView {
+			a.detailScroll = view.OriginY()
+		}
+	})
+	a.gui.SetRenderSearchStatusFunc(func(view *gocui.View, index, total int) {
+		if view.Name() == detailView {
+			view.Subtitle = "No matches"
+			if total > 0 {
+				view.Subtitle = fmt.Sprintf("%d/%d", index+1, total)
+			}
+		}
+	})
 	a.gui.SetManagerFunc(a.layout)
 	a.bindKeys()
+	a.bindDetailKeys()
 	a.bindMouse()
 }
 
@@ -86,6 +101,7 @@ func (a *app) loadPreview(keepView bool) {
 	a.stopPreview()
 	pane, row, commit := a.pane, a.current(), a.commit
 	if !keepView {
+		a.clearDetailSearch()
 		a.detail, a.detailTitle, a.detailScroll = "", previewTitles[pane], 0
 	}
 	if a.loading[pane] {
@@ -560,9 +576,10 @@ func (a *app) layout(g *gocui.Gui) error {
 	if a.renderedDetail != a.detail {
 		detail.SetContent(a.detail)
 		detail.SetOriginX(0)
+		detail.RefreshSearch()
 		a.renderedDetail = a.detail
 	}
-	a.detailScroll = min(a.detailScroll, max(0, strings.Count(a.detail, "\n")+1-detail.InnerHeight()))
+	a.detailScroll = min(a.detailScroll, max(0, detail.ViewLinesHeight()-detail.InnerHeight()))
 	detail.SetOriginY(a.detailScroll)
 	detail.ClampOriginXToContent()
 
@@ -642,16 +659,19 @@ func (a *app) setFocus() error {
 }
 
 func (a *app) footer() string {
+	if a.detailFocused {
+		return "j/k lines · Space/b pages · g/G start/end\n/ search · n/N matches · q/Esc back"
+	}
 	if a.notice != "" {
 		return rowText(a.notice) + "\n? help · q quit"
 	}
 	first := [...]string{
 		"r refresh · f fetch · p pull · P push · U arc up",
-		"space stage/unstage · c commit · d delete · D reset",
+		"Enter view · e hunks · Space stage · c commit · d delete · D reset",
 		"space switch · n new branch · d delete · o create PR",
 		"Enter commit files · 0 focus details",
 		"space apply · g pop · d drop",
-		"Esc back to commits · 0 focus patch",
+		"Enter view patch · Esc back to commits",
 	}
 	return first[a.pane] + "\nTab panels · 1–5 jump · ? help · q quit"
 }
@@ -677,6 +697,9 @@ func (a *app) cyclePane(step int) {
 }
 
 func (a *app) focusRow(pane, index int) {
+	if a.detailFocused {
+		a.clearDetailSearch()
+	}
 	a.detailFocused = false
 	if a.pane != pane || a.selected[pane] != index || a.detailTitle != previewTitles[pane] {
 		a.pane = pane
@@ -686,14 +709,77 @@ func (a *app) focusRow(pane, index int) {
 }
 
 func (a *app) move(delta int) {
-	if a.detailFocused {
-		a.detailScroll = max(0, a.detailScroll+delta)
-		return
-	}
 	index := min(max(0, a.selected[a.pane]+delta), max(0, len(a.rows[a.pane])-1))
 	if index != a.selected[a.pane] {
 		a.focusRow(a.pane, index)
 	}
+}
+
+func (a *app) focusDetail() error {
+	a.detailFocused = true
+	return a.setFocus()
+}
+
+func (a *app) openFilePreview() error {
+	if (a.pane == filesPane || a.pane == commitFilesPane) && a.current().id != "" {
+		return a.focusDetail()
+	}
+	return nil
+}
+
+func (a *app) clearDetailSearch() {
+	if view, err := a.gui.View(detailView); err == nil {
+		view.ClearSearch()
+		view.Subtitle = ""
+	}
+}
+
+func (a *app) leaveDetail() error {
+	a.clearDetailSearch()
+	a.detailFocused = false
+	return a.setFocus()
+}
+
+func (a *app) bindDetailKeys() {
+	g := a.gui
+	bind := func(action func(*gocui.View), keys ...gocui.Key) {
+		for _, key := range keys {
+			g.SetKeybinding(detailView, key, func(_ *gocui.Gui, view *gocui.View) error {
+				action(view)
+				return nil
+			})
+		}
+	}
+	runeKey, specialKey := gocui.NewKeyRune, gocui.NewKeyName
+	scroll := func(lines int) { a.detailScroll = max(0, a.detailScroll+lines) }
+	bind(func(*gocui.View) { scroll(1) }, runeKey('j'), specialKey(gocui.KeyArrowDown), specialKey(gocui.KeyEnter))
+	bind(func(*gocui.View) { scroll(-1) }, runeKey('k'), specialKey(gocui.KeyArrowUp))
+	bind(func(v *gocui.View) { scroll(max(1, v.InnerHeight()-1)) }, runeKey(' '), runeKey('f'), specialKey(gocui.KeyPgdn))
+	bind(func(v *gocui.View) { scroll(-max(1, v.InnerHeight()-1)) }, runeKey('b'), specialKey(gocui.KeyPgup))
+	bind(func(v *gocui.View) { scroll(max(1, v.InnerHeight()/2)) }, runeKey('d'))
+	bind(func(v *gocui.View) { scroll(-max(1, v.InnerHeight()/2)) }, runeKey('u'))
+	bind(func(*gocui.View) { a.detailScroll = 0 }, runeKey('g'), specialKey(gocui.KeyHome))
+	bind(func(v *gocui.View) { a.detailScroll = max(0, v.ViewLinesHeight()-v.InnerHeight()) }, runeKey('G'), specialKey(gocui.KeyEnd))
+	bind(func(v *gocui.View) { v.ScrollLeft(8) }, runeKey('H'), specialKey(gocui.KeyArrowLeft))
+	bind(func(v *gocui.View) { v.ScrollRight(8) }, runeKey('L'), specialKey(gocui.KeyArrowRight))
+	bind(func(v *gocui.View) {
+		a.ask("Search in preview", "", true, func(query string) {
+			a.clearDetailSearch()
+			if query != "" {
+				v.Search(query, nil)
+			}
+		})
+	}, runeKey('/'))
+
+	for _, key := range []gocui.Key{runeKey('q'), specialKey(gocui.KeyEsc), gocui.NewKeyStrMod("c", gocui.ModCtrl)} {
+		g.SetKeybinding(detailView, key, func(*gocui.Gui, *gocui.View) error { return a.leaveDetail() })
+	}
+	for pane := range paneCount {
+		bind(func(*gocui.View) { a.focus(pane) }, runeKey(rune('1'+pane)))
+	}
+	bind(func(*gocui.View) { a.cyclePane(1) }, specialKey(gocui.KeyTab))
+	bind(func(*gocui.View) { a.cyclePane(-1) }, specialKey(gocui.KeyBacktab))
+	bind(func(*gocui.View) { a.help() }, runeKey('?'))
 }
 
 func (a *app) bindMouse() {
@@ -726,6 +812,8 @@ func (a *app) bindMouse() {
 				a.focusRow(pane, index)
 				if pane == commitsPane && opts.IsDoubleClick {
 					a.openCommitFiles()
+				} else {
+					_ = a.openFilePreview()
 				}
 				return
 			}
@@ -739,7 +827,7 @@ func (a *app) bindMouse() {
 		})
 	}
 	bind(detailView, gocui.MouseLeft, func(*gocui.View, gocui.ViewMouseBindingOpts) {
-		a.detailFocused = true
+		_ = a.focusDetail()
 	})
 	bind(detailView, gocui.MouseWheelUp, func(*gocui.View, gocui.ViewMouseBindingOpts) {
 		a.detailScroll = max(0, a.detailScroll-3)
@@ -805,7 +893,7 @@ func (a *app) openResetMenu() {
 func (a *app) bindKeys() {
 	g := a.gui
 	bind := func(key gocui.Key, handler func() error) {
-		for _, view := range append(paneTitles[:], detailView) {
+		for _, view := range paneTitles {
 			g.SetKeybinding(view, key, func(*gocui.Gui, *gocui.View) error { return handler() })
 		}
 	}
@@ -830,7 +918,7 @@ func (a *app) bindKeys() {
 	for pane := range paneCount {
 		action(rune('1'+pane), func() { a.focus(pane) })
 	}
-	action('0', func() { a.detailFocused = true })
+	bind(gocui.NewKeyRune('0'), a.focusDetail)
 	action('j', func() { a.move(1) })
 	action('k', func() { a.move(-1) })
 	special(gocui.KeyArrowDown, func() { a.move(1) })
@@ -840,7 +928,7 @@ func (a *app) bindKeys() {
 	special(gocui.KeyPgup, func() { _, h := g.Size(); a.detailScroll = max(0, a.detailScroll-h+4) })
 	special(gocui.KeyPgdn, func() { _, h := g.Size(); a.detailScroll += max(1, h-4) })
 	special(gocui.KeyEsc, func() {
-		if a.pane == commitFilesPane && !a.detailFocused {
+		if a.pane == commitFilesPane {
 			a.closeCommitFiles()
 			return
 		}
@@ -962,6 +1050,9 @@ func (a *app) bindKeys() {
 			a.openCommitFiles()
 			return nil
 		}
+		return a.openFilePreview()
+	})
+	bind(gocui.NewKeyRune('e'), func() error {
 		row := a.current()
 		if a.ready() && a.pane == filesPane && row.changed != "" && !row.untracked && !row.conflicted {
 			return a.stageHunks(row.id)
@@ -1037,13 +1128,14 @@ func (a *app) bindKeys() {
 
 func (a *app) help() {
 	a.stopPreview()
+	a.clearDetailSearch()
 	a.detailTitle, a.detailScroll = "Keys", 0
 	a.detail = `Tab / Shift+Tab  Switch panels
 1–5              Jump to a panel
 j/k or ↑/↓       Select a row / scroll focused details
 Mouse click      Select a panel, row, or menu item
 Mouse wheel      Scroll the panel under the pointer
-0 / Esc          Focus details / return to list
+0                Focus the preview
 PgUp / PgDn      Scroll details vertically
 H / L            Scroll details horizontally
 r                Refresh
@@ -1051,7 +1143,8 @@ q / Ctrl+C       Quit
 
 Files
   Space          Stage unstaged changes or unstage indexed file
-  Enter          Run arc add -p for the selected file
+  Enter or click Open the selected file in the preview
+  e              Run arc add -p for the selected file
   a / u          Stage all / unstage selected file
   c              Commit the index
   d              Delete the selected file
@@ -1065,13 +1158,22 @@ Branches
 
 Commits
   Enter          Browse files changed by the selected commit
+  Enter or click Open the selected file in the preview
   Esc            Return from the file list to commits
+
+Preview
+  j/k, ↑/↓       Scroll by line
+  Space/f, b     Page down / up
+  d / u          Half a page down / up
+  g / G          Start / end
+  /, n, N        Search / next / previous match
+  q / Esc        Return to the list
 
 Stash
   Space          Apply with index
   g / d          Pop with index / drop
 
-Remote
+Remote (from the lists)
   f              Fetch current branch
   p              Pull (fast-forward only)
   P              Push current branch
