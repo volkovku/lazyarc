@@ -41,6 +41,7 @@ type app struct {
 	busy                        bool
 	prompt                      string
 	submit                      func(string)
+	resetMenu                   bool
 	cancelRefresh               context.CancelFunc
 	loading                     [paneCount]bool
 	loadErrors                  [paneCount]error
@@ -315,11 +316,29 @@ func (a *app) operate(args ...string) {
 		a.refresh()
 		return
 	}
+	a.runCommands(args)
+}
+
+func (a *app) runCommands(commands ...[]string) {
+	if a.busy {
+		return
+	}
+	args := commands[0]
 	a.stopReads()
 	a.busy = true
 	a.notice = "Running arc " + args[0] + "…"
 	go func() {
-		out, err := a.repo.output(context.Background(), args...)
+		var out string
+		var err error
+		for i, command := range commands {
+			out, err = a.repo.output(context.Background(), command...)
+			if err != nil {
+				if i > 0 {
+					err = fmt.Errorf("after arc %s succeeded: %w", strings.Join(commands[i-1], " "), err)
+				}
+				break
+			}
+		}
 		a.gui.Update(func(*gocui.Gui) error {
 			a.detailTitle = ""
 			if err == nil && len(args) >= 2 && args[0] == "pr" && args[1] == "create" {
@@ -413,12 +432,17 @@ func (a *app) layout(g *gocui.Gui) error {
 	detail.ClampOriginXToContent()
 
 	footer, _ := g.SetView(footerView, 0, h-3, w-1, h, 0)
-	footer.Visible, footer.Frame = a.submit == nil, false
+	promptVisible := a.submit != nil || a.resetMenu
+	footer.Visible, footer.Frame = !promptVisible, false
 	footer.SetContent(a.footer())
 
 	prompt, _ := g.SetView(promptView, 0, h-3, w-1, h-1, 0)
-	prompt.Visible, prompt.Editable, prompt.Title = a.submit != nil, true, a.prompt
+	prompt.Visible, prompt.Editable, prompt.Title = promptVisible, !a.resetMenu, a.prompt
 	prompt.FrameRunes = roundedFrameRunes
+	if a.resetMenu {
+		prompt.Title = "Reset files · Esc cancel"
+		prompt.SetContent("x all · h tracked · c untracked")
+	}
 	prompt.OnPaste = func(text string) error {
 		prompt.TextArea.TypeString(text)
 		return nil
@@ -430,7 +454,7 @@ func (a *app) layout(g *gocui.Gui) error {
 func (a *app) setFocus() error {
 	focus := paneTitles[a.pane]
 	switch {
-	case a.submit != nil:
+	case a.submit != nil || a.resetMenu:
 		focus = promptView
 	case a.detailFocused:
 		focus = detailView
@@ -445,7 +469,7 @@ func (a *app) footer() string {
 	}
 	first := [...]string{
 		"r refresh · f fetch · p pull · P push · U arc up",
-		"space stage/unstage · c commit · Enter hunks · s stash",
+		"space stage/unstage · c commit · d delete · D reset",
 		"space switch · n new branch · d delete · o create PR",
 		"0 focus details · PgUp/PgDn scroll",
 		"space apply · g pop · d drop",
@@ -482,14 +506,26 @@ func (a *app) ask(title string, submit func(string)) {
 		return
 	}
 	view.ClearTextArea()
+	view.Editable = true
 	view.SetOrigin(0, 0)
 	view.SetCursor(0, 0)
+	a.resetMenu = false
 	a.prompt, a.submit = title, submit
 	_ = a.setFocus()
 }
 
 func (a *app) confirm(question string, args ...string) {
 	a.ask(question+" · Enter confirm · Esc cancel", func(string) { a.operate(args...) })
+}
+
+func (a *app) openResetMenu() {
+	view, err := a.gui.View(promptView)
+	if err != nil {
+		return
+	}
+	a.resetMenu = true
+	view.Editable = false
+	_ = a.setFocus()
 }
 
 func (a *app) bindKeys() {
@@ -592,10 +628,21 @@ func (a *app) bindKeys() {
 			return
 		}
 		switch a.pane {
+		case filesPane:
+			if row.untracked {
+				a.confirm("Delete "+rowText(row.id)+"?", "clean", "--", row.id)
+			} else {
+				a.confirm("Delete and stage removal of "+rowText(row.id)+"?", "rm", "-f", "--", row.id)
+			}
 		case branchesPane:
 			a.confirm("Delete "+rowText(row.id)+"?", "branch", "-d", "--", row.id)
 		case stashPane:
 			a.confirm("Drop selected stash?", "stash", "drop", "--", row.id)
+		}
+	})
+	action('D', func() {
+		if a.pane == filesPane && a.ready() && len(a.rows[filesPane]) > 0 {
+			a.openResetMenu()
 		}
 	})
 	action(' ', func() {
@@ -635,7 +682,27 @@ func (a *app) bindKeys() {
 	})
 	g.SetKeybinding(promptView, gocui.NewKeyName(gocui.KeyEsc), func(*gocui.Gui, *gocui.View) error {
 		a.submit = nil
+		a.resetMenu = false
 		return a.setFocus()
+	})
+	resetOption := func(key rune, handler func()) {
+		g.SetKeybinding(promptView, gocui.NewKeyRune(key), func(*gocui.Gui, *gocui.View) error {
+			if a.resetMenu {
+				handler()
+			}
+			return nil
+		})
+	}
+	resetOption('x', func() {
+		a.ask("Discard all changes and delete untracked files? · Enter confirm · Esc cancel", func(string) {
+			a.runCommands([]string{"reset", "--hard", "HEAD"}, []string{"clean", "-d"})
+		})
+	})
+	resetOption('h', func() {
+		a.confirm("Discard staged and unstaged changes to tracked files?", "reset", "--hard", "HEAD")
+	})
+	resetOption('c', func() {
+		a.confirm("Delete all untracked files and directories?", "clean", "-d")
 	})
 	g.SetKeybinding(promptView, gocui.NewKeyName(gocui.KeyEnter), func(_ *gocui.Gui, v *gocui.View) error {
 		if submit := a.submit; submit != nil {
@@ -665,6 +732,8 @@ Files
   Enter          Run arc add -p for the selected file
   a / u          Stage all / unstage selected file
   c              Commit the index
+  d              Delete the selected file
+  D              Reset menu (x all, h tracked, c untracked)
   s              Stash changes, including untracked files
 
 Branches

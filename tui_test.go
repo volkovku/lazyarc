@@ -75,6 +75,54 @@ func TestBranchGraphPreview(t *testing.T) {
 	}
 }
 
+func TestResetMenuCanBeCancelledFromConfirmation(t *testing.T) {
+	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, PlayRecording: true, Width: 80, Height: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gui.Close()
+
+	a := &app{gui: gui, pane: filesPane}
+	a.rows[filesPane] = []entry{{id: "changed.txt", changed: "M"}}
+	a.configure()
+	if err := a.layout(gui); err != nil {
+		t.Fatal(err)
+	}
+
+	timeout := time.AfterFunc(5*time.Second, func() {
+		gui.Update(func(*gocui.Gui) error { return errors.New("reset menu test timed out") })
+	})
+	defer timeout.Stop()
+	go func() {
+		send := func(key tcell.Key, text string) {
+			event := gocui.NewTcellKeyEventWrapper(tcell.NewEventKey(key, text, tcell.ModNone))
+			gui.WaitUntilDone(gui.ReplayKeyEvent(event))
+		}
+		send(tcell.KeyRune, "D")
+		send(tcell.KeyRune, "x")
+		confirmation := make(chan bool, 1)
+		gui.Update(func(*gocui.Gui) error {
+			ready := !a.resetMenu && a.submit != nil && !a.busy
+			confirmation <- ready
+			if !ready {
+				return errors.New("expected the reset confirmation to be open")
+			}
+			return nil
+		})
+		if <-confirmation {
+			send(tcell.KeyEsc, "")
+			send(tcell.KeyRune, "q")
+		}
+	}()
+
+	if err := gui.MainLoop(); !errors.Is(err, gocui.ErrQuit) {
+		t.Fatal(err)
+	}
+	if a.resetMenu || a.submit != nil || a.busy {
+		t.Fatal("cancelling reset left an active operation")
+	}
+}
+
 func TestPanelFramesFollowFocus(t *testing.T) {
 	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, Width: 80, Height: 24})
 	if err != nil {
