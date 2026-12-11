@@ -23,14 +23,16 @@ const (
 	commitsPane
 	stashPane
 	paneCount
-	commitFilesPane = paneCount
-	paneStateCount  = paneCount + 1
+	commitFilesPane    = paneCount
+	remoteBranchesPane = paneCount + 1
+	paneStateCount     = paneCount + 2
 )
 
-var paneTitles = [paneStateCount]string{"Status", "Files", "Branches", "Commits", "Stash", "Commit files"}
+var paneTitles = [paneStateCount]string{"Status", "Files", "Branches", "Commits", "Stash", "Commit files", "Remote branches"}
 
 type entry struct {
 	id, label, author, parent      string
+	upstream                       string
 	staged, changed                string
 	untracked, conflicted, current bool
 }
@@ -120,17 +122,6 @@ func (r repository) load(ctx context.Context, pane int) ([]entry, error) {
 			return nil, err
 		}
 		return files.entries(), nil
-	case branchesPane:
-		var branches []struct {
-			Name    string
-			Current bool
-		}
-		if err := r.json(ctx, &branches, "branch", "--json"); err != nil {
-			return nil, err
-		}
-		for _, branch := range branches {
-			rows = append(rows, entry{id: branch.Name, label: branch.Name, current: branch.Current})
-		}
 	case commitsPane:
 		var commits []struct {
 			Commit, Author, Message string
@@ -160,6 +151,28 @@ func (r repository) load(ctx context.Context, pane int) ([]entry, error) {
 }
 
 func shortID(id string) string { return id[:min(len(id), 8)] }
+
+func (r repository) branches(ctx context.Context) (local, remote []entry, err error) {
+	var branches []struct {
+		Name, Remote   string
+		Local, Current bool
+	}
+	if err := r.json(ctx, &branches, "branch", "--all", "-vv", "--json"); err != nil {
+		return nil, nil, err
+	}
+	for _, branch := range branches {
+		if branch.Name == "" {
+			continue
+		}
+		row := entry{id: branch.Name, label: branch.Name, current: branch.Current, upstream: branch.Remote}
+		if branch.Local {
+			local = append(local, row)
+		} else {
+			remote = append(remote, row)
+		}
+	}
+	return local, remote, nil
+}
 
 func (r repository) commitFiles(ctx context.Context, commit entry) ([]entry, error) {
 	var result []struct{ Names []statusPath }
@@ -261,7 +274,7 @@ func (r repository) preview(ctx context.Context, pane int, row, commit entry) (s
 			}
 		}
 		return strings.Join(sections, "\n"), nil
-	case branchesPane:
+	case branchesPane, remoteBranchesPane:
 		return r.output(ctx, "log", "--no-color", "--oneline", "--graph", "-n30", "--", row.id)
 	case commitsPane:
 		return r.output(ctx, "show", "--no-color", "--git", "--", row.id)

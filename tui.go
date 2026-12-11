@@ -21,7 +21,8 @@ const (
 )
 
 var roundedFrameRunes = []rune{'─', '│', '╭', '╮', '╰', '╯'}
-var previewTitles = [paneStateCount]string{"Working tree", "Diff", "Branch history", "Commit details", "Stash changes", "Patch"}
+var previewTitles = [paneStateCount]string{"Working tree", "Diff", "Branch history", "Commit details", "Stash changes", "Patch", "Remote branch history"}
+var branchTabs = []string{"Local", "Remote"}
 
 const (
 	redSGR     = "31"
@@ -38,6 +39,7 @@ type app struct {
 	selected                    [paneStateCount]int
 	pane                        int
 	commit                      entry
+	remoteBranches              bool
 	detailFocused               bool
 	detail, detailTitle, notice string
 	cancelPreview               context.CancelFunc
@@ -127,7 +129,7 @@ func (a *app) loadPreview(keepView bool) {
 		out, err := a.repo.preview(readCtx, pane, row, commit)
 		if err != nil {
 			out = terminalText(err.Error())
-		} else if pane == branchesPane {
+		} else if pane == branchesPane || pane == remoteBranchesPane {
 			out = branchGraphPreview(out)
 		} else {
 			hasDiff := (pane == filesPane && !row.untracked) || pane == commitsPane || pane == stashPane || pane == commitFilesPane
@@ -255,6 +257,8 @@ func listRow(pane int, row entry) string {
 			return styled("* "+label, "1;"+greenSGR)
 		}
 		return "  " + styled(label, cyanSGR)
+	case remoteBranchesPane:
+		return styled(label, cyanSGR)
 	case commitsPane:
 		prefix := styled(rowText(shortID(row.id)), yellowSGR) + " "
 		if initials := authorInitials(row.author); initials != "" {
@@ -346,6 +350,7 @@ func (a *app) refresh() {
 	a.stopReads()
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancelRefresh = cancel
+	a.loading[remoteBranchesPane] = true
 	for pane := range paneCount {
 		a.loading[pane] = true
 		a.loadPane(ctx, pane, false)
@@ -363,11 +368,14 @@ func (a *app) loadPane(ctx context.Context, pane int, poll bool) {
 	go func() {
 		readCtx, timeout := context.WithTimeout(ctx, 30*time.Second)
 		defer timeout()
-		var rows []entry
+		var rows, remotes []entry
 		var err error
-		if pane == commitFilesPane {
+		switch pane {
+		case branchesPane:
+			rows, remotes, err = a.repo.branches(readCtx)
+		case commitFilesPane:
 			rows, err = a.repo.commitFiles(readCtx, commit)
-		} else {
+		default:
 			rows, err = a.repo.load(readCtx, pane)
 		}
 		if ctx.Err() != nil {
@@ -385,32 +393,39 @@ func (a *app) loadPane(ctx context.Context, pane int, poll bool) {
 					return nil
 				}
 			}
-			before, hadError := a.current(), a.loadErrors[pane] != nil
-			if !slices.Equal(a.rows[pane], rows) {
-				index := a.selected[pane]
-				a.selected[pane] = min(index, max(0, len(rows)-1))
-				if old := a.rows[pane]; index < len(old) {
-					for i, row := range rows {
-						if row.id == old[index].id {
-							a.selected[pane] = i
-							break
-						}
-					}
-				}
-				a.rows[pane] = rows
-				a.redrawRows[pane] = true
+			if pane == branchesPane {
+				a.updatePane(remoteBranchesPane, remotes, err, false)
 			}
-			a.loading[pane], a.loadErrors[pane] = false, err
-			if pane == a.pane && a.detailTitle == previewTitles[pane] {
-				if !poll || before != a.current() || hadError {
-					a.refreshPreview()
-				} else if before.id != "" && a.cancelPreview == nil {
-					a.loadPreview(true)
-				}
-			}
+			a.updatePane(pane, rows, err, poll)
 			return nil
 		})
 	}()
+}
+
+func (a *app) updatePane(pane int, rows []entry, err error, poll bool) {
+	before, hadError := a.current(), a.loadErrors[pane] != nil
+	if !slices.Equal(a.rows[pane], rows) {
+		index := a.selected[pane]
+		a.selected[pane] = min(index, max(0, len(rows)-1))
+		if old := a.rows[pane]; index < len(old) {
+			for i, row := range rows {
+				if row.id == old[index].id {
+					a.selected[pane] = i
+					break
+				}
+			}
+		}
+		a.rows[pane] = rows
+		a.redrawRows[pane] = true
+	}
+	a.loading[pane], a.loadErrors[pane] = false, err
+	if pane == a.pane && a.detailTitle == previewTitles[pane] {
+		if !poll || before != a.current() || hadError {
+			a.refreshPreview()
+		} else if before.id != "" && a.cancelPreview == nil {
+			a.loadPreview(true)
+		}
+	}
 }
 
 func (a *app) loadCommitFiles() {
@@ -552,6 +567,13 @@ func (a *app) layout(g *gocui.Gui) error {
 		view.InactiveViewSelBgColor = gocui.ColorBlack
 		view.SelBgColor, view.SelFgColor = gocui.ColorBlue, gocui.ColorWhite
 		view.SelTextColor = gocui.AttrBold
+		if slot == branchesPane {
+			view.Tabs, view.TabIndex = branchTabs, 0
+			view.SelFgColor = g.SelFgColor
+			if pane == remoteBranchesPane {
+				view.TabIndex = 1
+			}
+		}
 		if a.redrawRows[pane] {
 			var list strings.Builder
 			for i, row := range a.rows[pane] {
@@ -668,10 +690,11 @@ func (a *app) footer() string {
 	first := [...]string{
 		"r refresh · f fetch · p pull · P push · U arc up",
 		"Enter view · e hunks · Space stage · c commit · d delete · D reset",
-		"space switch · n new branch · d delete · o create PR",
+		"Space checkout · n new · d delete · o PR · ] remotes",
 		"Enter commit files · 0 focus details",
 		"space apply · g pop · d drop",
 		"Enter view patch · Esc back to commits",
+		"Space checkout · n new local branch · f fetch · [ local",
 	}
 	return first[a.pane] + "\nTab panels · 1–5 jump · ? help · q quit"
 }
@@ -679,6 +702,9 @@ func (a *app) footer() string {
 func (a *app) paneAt(slot int) int {
 	if slot == commitsPane && a.commit.id != "" {
 		return commitFilesPane
+	}
+	if slot == branchesPane && a.remoteBranches {
+		return remoteBranchesPane
 	}
 	return slot
 }
@@ -692,8 +718,51 @@ func (a *app) cyclePane(step int) {
 	slot := a.pane
 	if slot == commitFilesPane {
 		slot = commitsPane
+	} else if slot == remoteBranchesPane {
+		slot = branchesPane
 	}
 	a.focus((slot + step + paneCount) % paneCount)
+}
+
+func (a *app) selectBranchTab(remote bool) {
+	a.remoteBranches = remote
+	a.focus(branchesPane)
+}
+
+func validBranchName(name string) bool {
+	return name != "" && !strings.HasPrefix(name, "-") && strings.IndexFunc(name, func(r rune) bool { return r <= ' ' }) < 0
+}
+
+func (a *app) checkoutRemoteBranch(row entry, createNew bool) {
+	suggested := row.id
+	if _, name, ok := strings.Cut(row.id, "/"); ok {
+		suggested = name
+	}
+	for _, local := range a.rows[branchesPane] {
+		if local.id == suggested {
+			if !createNew && local.upstream == row.id {
+				a.operate("checkout", "--", local.id)
+				return
+			}
+			suggested = ""
+			break
+		}
+	}
+
+	body := "Source: " + rowText(row.id)
+	if suggested != "" {
+		body += "\nEnter uses " + rowText(suggested) + " if the name is blank."
+	}
+	a.ask("Local branch name", body, true, func(name string) {
+		if name == "" {
+			name = suggested
+		}
+		if !validBranchName(name) {
+			a.notice = "Enter a valid local branch name"
+			return
+		}
+		a.operate("checkout", "-b", name, "--", row.id)
+	})
 }
 
 func (a *app) focusRow(pane, index int) {
@@ -918,6 +987,22 @@ func (a *app) bindKeys() {
 	for pane := range paneCount {
 		action(rune('1'+pane), func() { a.focus(pane) })
 	}
+	for _, pane := range []int{branchesPane, remoteBranchesPane} {
+		g.SetTabClickBinding(paneTitles[pane], func(tab int) error {
+			a.selectBranchTab(tab == 1)
+			return nil
+		})
+	}
+	action('[', func() {
+		if a.pane == remoteBranchesPane {
+			a.selectBranchTab(false)
+		}
+	})
+	action(']', func() {
+		if a.pane == branchesPane {
+			a.selectBranchTab(true)
+		}
+	})
 	bind(gocui.NewKeyRune('0'), a.focusDetail)
 	action('j', func() { a.move(1) })
 	action('k', func() { a.move(-1) })
@@ -928,15 +1013,31 @@ func (a *app) bindKeys() {
 	special(gocui.KeyPgup, func() { _, h := g.Size(); a.detailScroll = max(0, a.detailScroll-h+4) })
 	special(gocui.KeyPgdn, func() { _, h := g.Size(); a.detailScroll += max(1, h-4) })
 	special(gocui.KeyEsc, func() {
-		if a.pane == commitFilesPane {
+		switch a.pane {
+		case commitFilesPane:
 			a.closeCommitFiles()
-			return
+		case remoteBranchesPane:
+			a.selectBranchTab(false)
+		default:
+			a.detailFocused = false
+			a.refreshPreview()
 		}
-		a.detailFocused = false
-		a.refreshPreview()
 	})
 	action('r', func() { a.operate() })
-	action('f', func() { a.operate("fetch") })
+	action('f', func() {
+		if a.pane != remoteBranchesPane {
+			a.operate("fetch")
+			return
+		}
+		a.ask("Fetch remote branches", "Enter a branch name or a prefix such as users/login/.", true, func(name string) {
+			name = strings.TrimPrefix(name, "arcadia/")
+			if !validBranchName(name) {
+				a.notice = "Enter a valid branch name or prefix"
+				return
+			}
+			a.operate("fetch", "--", name)
+		})
+	})
 	action('p', func() { a.confirm("Pull current branch?", "", "pull", "--ff-only") })
 	action('P', func() { a.confirm("Push current branch?", "", "push") })
 	action('U', func() { a.confirm("Update current PR from trunk?", "", "up") })
@@ -968,14 +1069,19 @@ func (a *app) bindKeys() {
 		}
 	})
 	action('n', func() {
-		if a.pane == branchesPane {
+		switch a.pane {
+		case branchesPane:
 			a.ask("New branch name", "", true, func(name string) {
-				if name != "" && !strings.HasPrefix(name, "-") && strings.IndexFunc(name, func(r rune) bool { return r <= ' ' }) < 0 {
+				if validBranchName(name) {
 					a.operate("checkout", "-b", name)
 				} else {
 					a.notice = "Enter a valid branch name"
 				}
 			})
+		case remoteBranchesPane:
+			if row := a.current(); a.ready() && row.id != "" {
+				a.checkoutRemoteBranch(row, true)
+			}
 		}
 	})
 	action('o', func() {
@@ -1031,6 +1137,8 @@ func (a *app) bindKeys() {
 			}
 		case branchesPane:
 			a.operate("checkout", "--", row.id)
+		case remoteBranchesPane:
+			a.checkoutRemoteBranch(row, false)
 		case stashPane:
 			a.operate("stash", "apply", "--index", "--", row.id)
 		}
@@ -1152,9 +1260,15 @@ Files
   s              Stash changes, including untracked files
 
 Branches
+  ] / [          Switch between remote and local branches
   Space          Check out selected branch
   n / d          Create / delete branch
   o              Create a PR from the current branch and push its commits
+
+Remote branches
+  Space          Check out the selected remote branch as a local branch
+  n              Create and check out a new local tracking branch
+  f              Fetch a branch or prefix into the list
 
 Commits
   Enter          Browse files changed by the selected commit
