@@ -73,34 +73,57 @@ printf '%s\n' '{"status":{"untracked":[{"path":"a.txt","status":"untracked"}],"c
 	}
 }
 
-func TestSelectedFilePathScrollsWithoutMovingOtherRows(t *testing.T) {
+func TestSelectedLabelsScrollWithoutMovingOtherRows(t *testing.T) {
+	const longLabel = "е\u0301/long/directory/with/a/long/name"
+	tests := []struct {
+		pane   int
+		row    entry
+		prefix string
+	}{
+		{filesPane, entry{id: "file", label: longLabel, changed: "M"}, " M "},
+		{commitFilesPane, entry{id: "file", label: longLabel, changed: "A"}, "A "},
+		{branchesPane, entry{id: "branch", label: longLabel, current: true}, "* "},
+		{remoteBranchesPane, entry{id: "branch", label: longLabel}, ""},
+		{commitsPane, entry{id: "0123456789", label: "е\u0301short subject", author: "李 明"}, "01234567 李明 "},
+	}
+	for _, tt := range tests {
+		t.Run(paneTitles[tt.pane], func(t *testing.T) {
+			testLabelScroll(t, tt.pane, tt.row, tt.prefix)
+		})
+	}
+}
+
+func testLabelScroll(t *testing.T, pane int, row entry, prefix string) {
+	t.Helper()
 	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, Width: 80, Height: 24})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer gui.Close()
-	a := &app{gui: gui, pane: filesPane}
-	defer a.stopPathScroll()
-	const path = "е\u0301/long/directory/with/a/long/file.txt"
-	a.rows[filesPane] = []entry{
-		{id: path, label: path, changed: "M"},
-		{id: "short.txt", label: "short.txt", changed: "M"},
+	a := &app{gui: gui, pane: pane, remoteBranches: pane == remoteBranchesPane}
+	defer a.stopLabelScroll()
+	if pane == commitFilesPane {
+		a.commit = entry{id: "commit"}
 	}
-	a.redrawRows[filesPane] = true
+	a.rows[pane] = []entry{row, {id: "other", label: "other"}}
+	a.redrawRows[pane] = true
 	a.configure()
 	if err := a.layout(gui); err != nil {
 		t.Fatal(err)
 	}
-	files, _ := gui.View(paneTitles[filesPane])
-	if a.pathScroll == nil {
-		t.Fatal("expected long path to scroll")
+	view, _ := gui.View(paneTitles[pane])
+	other := view.BufferLines()[1]
+	const firstGrapheme = "е\u0301"
+	shifted := prefix + strings.TrimPrefix(row.label, firstGrapheme)
+	if a.labelScroll == nil {
+		t.Fatal("expected long label to scroll")
 	}
-	a.pathScroll.timer.Stop()
-	a.schedulePathScroll(a.pathScroll, 0)
+	a.labelScroll.timer.Stop()
+	a.scheduleLabelScroll(a.labelScroll, 0)
 	gui.Update(func(*gocui.Gui) error {
 		// Check after the timer's event, including the first grapheme's accent.
 		deadline := time.AfterFunc(5*time.Second, func() {
-			gui.Update(func(*gocui.Gui) error { return errors.New("path did not scroll") })
+			gui.Update(func(*gocui.Gui) error { return errors.New("label did not scroll") })
 		})
 		go func() {
 			ticker := time.NewTicker(5 * time.Millisecond)
@@ -112,12 +135,12 @@ func TestSelectedFilePathScrollsWithoutMovingOtherRows(t *testing.T) {
 					return
 				case <-ticker.C:
 					gui.UpdateContentOnlyBackground(func(*gocui.Gui) error {
-						if a.pathScroll.offset == 0 {
+						if a.labelScroll.offset == 0 {
 							return nil
 						}
-						rows := files.BufferLines()
-						if rows[0] != " M /long/directory/with/a/long/file.txt" || rows[1] != " M short.txt" {
-							return errors.New("the animation should move only the selected path by one grapheme")
+						rows := view.BufferLines()
+						if rows[0] != shifted || rows[1] != other {
+							return fmt.Errorf("after one scroll step got %q; want %q and %q", rows, shifted, other)
 						}
 						if err := a.focusDetail(); err != nil {
 							return err
@@ -125,8 +148,8 @@ func TestSelectedFilePathScrollsWithoutMovingOtherRows(t *testing.T) {
 						if err := a.layout(gui); err != nil {
 							return err
 						}
-						if a.pathScroll != nil || files.BufferLines()[0] != " M "+path {
-							return errors.New("leaving the list should restore the complete path")
+						if a.labelScroll != nil || view.BufferLines()[0] != prefix+row.label {
+							return errors.New("leaving the list should restore the complete label")
 						}
 						return gocui.ErrQuit
 					})
@@ -318,7 +341,7 @@ func TestSearchInLists(t *testing.T) {
 			}
 			defer gui.Close()
 			a := &app{gui: gui, pane: pane, remoteBranches: pane == remoteBranchesPane}
-			defer a.stopPathScroll()
+			defer a.stopLabelScroll()
 			if pane == commitFilesPane {
 				a.commit = entry{id: "commit"}
 			}

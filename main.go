@@ -38,7 +38,7 @@ func run(dir string) error {
 
 	app := &app{repo: repo, gui: gui, pane: filesPane}
 	app.configure()
-	defer app.stopPathScroll()
+	defer app.stopLabelScroll()
 	app.refresh()
 	defer app.stopReads()
 	watchCtx, stopWatch := context.WithCancel(context.Background())

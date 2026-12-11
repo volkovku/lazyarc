@@ -62,7 +62,7 @@ type app struct {
 	loadErrors                  [paneStateCount]error
 	renderedDetail              string
 	redrawRows                  [paneStateCount]bool
-	pathScroll                  *pathScroll
+	labelScroll                 *labelScroll
 }
 
 type menuItem struct {
@@ -71,7 +71,7 @@ type menuItem struct {
 	run   func()
 }
 
-type pathScroll struct {
+type labelScroll struct {
 	pane, index, width int
 	row                entry
 	label              string
@@ -567,7 +567,7 @@ func (a *app) layout(g *gocui.Gui) error {
 		view.Visible = false
 	}
 	if w < 38 || h < 19 {
-		a.stopPathScroll()
+		a.stopLabelScroll()
 		view, _ := g.SetView("small", 0, 0, max(1, w-1), max(1, h-1), 0)
 		view.Visible, view.Frame = true, false
 		view.SetContent("Enlarge terminal")
@@ -576,7 +576,7 @@ func (a *app) layout(g *gocui.Gui) error {
 		return err
 	}
 	left := min(46, max(16, w/3))
-	a.syncPathScroll(left - 2)
+	a.syncLabelScroll(left - 2)
 	available := h - 3
 	nextY := 0
 	for slot := range paneCount {
@@ -636,7 +636,7 @@ func (a *app) renderList(pane int, view *gocui.View) {
 			if i > 0 {
 				list.WriteByte('\n')
 			}
-			if scroll := a.pathScroll; scroll != nil && pane == scroll.pane && i == scroll.index {
+			if scroll := a.labelScroll; scroll != nil && pane == scroll.pane && i == scroll.index {
 				row.label = scroll.label[scroll.offset:]
 			}
 			list.WriteString(listRow(pane, row))
@@ -720,39 +720,53 @@ func (a *app) layoutDialog(g *gocui.Gui, w, h int) {
 	g.Cursor = input
 }
 
-func (a *app) syncPathScroll(width int) {
-	if !isFilePane(a.pane) || a.detailFocused || a.submit != nil || len(a.menu) != 0 || !a.gui.IsFocused() {
-		a.stopPathScroll()
+func (a *app) syncLabelScroll(width int) {
+	if a.detailFocused || a.submit != nil || len(a.menu) != 0 || !a.gui.IsFocused() {
+		a.stopLabelScroll()
 		return
 	}
 	if view, err := a.gui.View(paneTitles[a.pane]); err == nil && view.IsSearching() {
-		a.stopPathScroll()
+		a.stopLabelScroll()
 		return
 	}
 	row, index := a.current(), a.selected[a.pane]
-	if a.pane == filesPane {
+	switch a.pane {
+	case filesPane:
 		width -= 3
-	} else if row.changed != "" {
+	case commitFilesPane:
+		if row.changed != "" {
+			width -= 2
+		}
+	case branchesPane:
 		width -= 2
+	case remoteBranchesPane:
+	case commitsPane:
+		width -= uniseg.StringWidth(rowText(shortID(row.id))) + 1
+		if initials := authorInitials(row.author); initials != "" {
+			width -= uniseg.StringWidth(rowText(initials)) + 1
+		}
+	default:
+		a.stopLabelScroll()
+		return
 	}
-	if scroll := a.pathScroll; scroll != nil && scroll.pane == a.pane &&
+	if scroll := a.labelScroll; scroll != nil && scroll.pane == a.pane &&
 		scroll.index == index && scroll.row == row && scroll.width == width {
 		return
 	}
-	a.stopPathScroll()
+	a.stopLabelScroll()
 	label := rowText(row.label)
 	if row.id == "" || width < 1 || uniseg.StringWidth(label) <= width {
 		return
 	}
-	scroll := &pathScroll{pane: a.pane, index: index, width: width, row: row, label: label}
-	a.pathScroll = scroll
-	a.schedulePathScroll(scroll, 700*time.Millisecond)
+	scroll := &labelScroll{pane: a.pane, index: index, width: width, row: row, label: label}
+	a.labelScroll = scroll
+	a.scheduleLabelScroll(scroll, 700*time.Millisecond)
 }
 
-func (a *app) schedulePathScroll(scroll *pathScroll, delay time.Duration) {
+func (a *app) scheduleLabelScroll(scroll *labelScroll, delay time.Duration) {
 	scroll.timer = time.AfterFunc(delay, func() {
 		a.gui.UpdateContentOnlyBackground(func(*gocui.Gui) error {
-			if a.pathScroll != scroll {
+			if a.labelScroll != scroll {
 				return nil
 			}
 			view, err := a.gui.View(paneTitles[scroll.pane])
@@ -773,19 +787,19 @@ func (a *app) schedulePathScroll(scroll *pathScroll, delay time.Duration) {
 			row := scroll.row
 			row.label = scroll.label[scroll.offset:]
 			view.OverwriteLines(scroll.index, listRow(scroll.pane, row))
-			a.schedulePathScroll(scroll, nextDelay)
+			a.scheduleLabelScroll(scroll, nextDelay)
 			return nil
 		})
 	})
 }
 
-func (a *app) stopPathScroll() {
-	if scroll := a.pathScroll; scroll != nil {
+func (a *app) stopLabelScroll() {
+	if scroll := a.labelScroll; scroll != nil {
 		scroll.timer.Stop()
 		if scroll.offset != 0 {
 			a.redrawRows[scroll.pane] = true
 		}
-		a.pathScroll = nil
+		a.labelScroll = nil
 	}
 }
 
@@ -953,7 +967,7 @@ func (a *app) openSearch(view *gocui.View) {
 			a.clearDetailSearch()
 		} else {
 			a.clearListSearch(view)
-			a.stopPathScroll()
+			a.stopLabelScroll()
 			a.renderList(pane, view)
 		}
 		if query != "" {
