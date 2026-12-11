@@ -111,3 +111,54 @@ func TestPanelFramesFollowFocus(t *testing.T) {
 	assertFocus(x, y, false)
 	assertFocus(detailX, detailY, true)
 }
+
+func TestListColorsRenderOnScreen(t *testing.T) {
+	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, Width: 80, Height: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gui.Close()
+
+	a := &app{gui: gui, pane: filesPane}
+	a.rows[filesPane] = []entry{
+		{label: "mixed.go", staged: "M", changed: "M"},
+		{label: "new.go", changed: "?", untracked: true},
+		{label: "conflict.go", changed: "U", conflicted: true},
+	}
+	a.rows[branchesPane] = []entry{{label: "trunk", current: true}, {label: "feature"}}
+	a.rows[commitsPane] = []entry{{id: "abcdef1234", label: "Subject", author: "Kirill Volkov"}}
+	a.redrawRows[filesPane], a.redrawRows[branchesPane], a.redrawRows[commitsPane] = true, true, true
+	a.configure()
+	if err := a.layout(gui); err != nil {
+		t.Fatal(err)
+	}
+	gui.ForceFlushViewsContentOnly(gui.Views())
+
+	for _, cell := range []struct {
+		pane, x, y int
+		text       string
+		color      tcell.Color
+	}{
+		{filesPane, 0, 0, "M", tcell.ColorGreen},
+		{filesPane, 1, 0, "M", tcell.ColorMaroon},
+		{filesPane, 3, 0, "m", tcell.ColorMaroon},
+		{filesPane, 1, 1, "?", tcell.ColorOlive},
+		{filesPane, 1, 2, "U", tcell.ColorPurple},
+		{branchesPane, 0, 0, "*", tcell.ColorGreen},
+		{branchesPane, 2, 1, "f", tcell.ColorTeal},
+		{commitsPane, 0, 0, "a", tcell.ColorOlive},
+		{commitsPane, 9, 0, "K", tcell.ColorPurple},
+		{commitsPane, 12, 0, "S", tcell.ColorDefault},
+	} {
+		view, err := gui.View(paneTitles[cell.pane])
+		if err != nil {
+			t.Fatal(err)
+		}
+		x, y, _, _ := view.Dimensions()
+		got, style, _ := gocui.Screen.Get(x+1+cell.x, y+1+cell.y)
+		if got != cell.text || style.GetForeground() != cell.color {
+			t.Errorf("%s cell (%d, %d) = %q in %v, want %q in %v",
+				paneTitles[cell.pane], cell.x, cell.y, got, style.GetForeground(), cell.text, cell.color)
+		}
+	}
+}

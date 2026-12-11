@@ -28,8 +28,9 @@ const (
 var paneTitles = [paneCount]string{"Status", "Files", "Branches", "Commits", "Stash"}
 
 type entry struct {
-	id, label                              string
-	staged, changed, untracked, conflicted bool
+	id, label, author              string
+	staged, changed                string
+	untracked, conflicted, current bool
 }
 
 type statusPath struct {
@@ -126,21 +127,16 @@ func (r repository) load(ctx context.Context, pane int) ([]entry, error) {
 			return nil, err
 		}
 		for _, branch := range branches {
-			prefix := "  "
-			if branch.Current {
-				prefix = "* "
-			}
-			rows = append(rows, entry{id: branch.Name, label: prefix + branch.Name})
+			rows = append(rows, entry{id: branch.Name, label: branch.Name, current: branch.Current})
 		}
 	case commitsPane:
-		var commits []struct{ Commit, Message string }
+		var commits []struct{ Commit, Author, Message string }
 		if err := r.json(ctx, &commits, "log", "--json", "-n50"); err != nil {
 			return nil, err
 		}
 		for _, commit := range commits {
 			title, _, _ := strings.Cut(commit.Message, "\n")
-			label := shortID(commit.Commit) + " " + title
-			rows = append(rows, entry{id: commit.Commit, label: label})
+			rows = append(rows, entry{id: commit.Commit, label: title, author: commit.Author})
 		}
 	case stashPane:
 		var stashes []struct{ ID, Description string }
@@ -185,8 +181,8 @@ func (s statusResult) entries() []entry {
 		mark := paths[path]
 		index, worktree := statusLetter(mark.index), statusLetter(mark.worktree)
 		rows = append(rows, entry{
-			id: path, label: index + worktree + " " + path,
-			staged: mark.index != "", changed: mark.worktree != "",
+			id: path, label: path,
+			staged: index, changed: worktree,
 			untracked: worktree == "?", conflicted: index == "U" || worktree == "U",
 		})
 	}
@@ -196,7 +192,7 @@ func (s statusResult) entries() []entry {
 func statusLetter(status string) string {
 	switch status {
 	case "":
-		return " "
+		return ""
 	case "untracked":
 		return "?"
 	case "new file", "added":
@@ -224,8 +220,8 @@ func (r repository) preview(ctx context.Context, pane int, row entry) (string, e
 			title string
 			args  []string
 		}{
-			{row.changed, "Unstaged", []string{"diff", "--no-color", "--git", "--", row.id}},
-			{row.staged, "Staged", []string{"diff", "--cached", "--no-color", "--git", "--", row.id}},
+			{row.changed != "", "Unstaged", []string{"diff", "--no-color", "--git", "--", row.id}},
+			{row.staged != "", "Staged", []string{"diff", "--cached", "--no-color", "--git", "--", row.id}},
 		} {
 			if diff.show {
 				out, err := r.output(ctx, diff.args...)

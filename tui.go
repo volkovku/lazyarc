@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"lazyarc/pkg/gocui"
 )
@@ -18,6 +19,14 @@ const (
 )
 
 var roundedFrameRunes = []rune{'─', '│', '╭', '╮', '╰', '╯'}
+
+const (
+	redSGR     = "31"
+	greenSGR   = "32"
+	yellowSGR  = "33"
+	magentaSGR = "35"
+	cyanSGR    = "36"
+)
 
 type app struct {
 	repo                        repository
@@ -116,28 +125,85 @@ func previewText(text string, hasDiff bool) string {
 		switch {
 		case strings.HasPrefix(line, "diff --"):
 			inPatch, inHunk = true, false
-			style = "\x1b[1m"
+			style = "1"
 		case line == "\n":
 			inPatch, inHunk = false, false
 		case inPatch && strings.HasPrefix(line, "@@"):
 			inHunk = true
-			style = "\x1b[36m"
+			style = cyanSGR
 		case inHunk && strings.HasPrefix(line, "+"):
-			style = "\x1b[32m"
+			style = greenSGR
 		case inHunk && strings.HasPrefix(line, "-"):
-			style = "\x1b[31m"
+			style = redSGR
 		}
 		if style == "" {
 			result.WriteString(line)
 			continue
 		}
 		content, _, hasNewline := strings.Cut(line, "\n")
-		result.WriteString(style + content + "\x1b[0m")
+		result.WriteString(styled(content, style))
 		if hasNewline {
 			result.WriteByte('\n')
 		}
 	}
 	return result.String()
+}
+
+func styled(text, sgr string) string { return "\x1b[" + sgr + "m" + text + "\x1b[0m" }
+
+func listRow(pane int, row entry) string {
+	label := rowText(row.label)
+	switch pane {
+	case filesPane:
+		staged, changed := " ", " "
+		fileColor := greenSGR
+		switch {
+		case row.conflicted:
+			fileColor = magentaSGR
+		case row.untracked:
+			fileColor = yellowSGR
+		case row.changed != "":
+			fileColor = redSGR
+		}
+		if row.staged != "" {
+			indexColor := greenSGR
+			if row.staged == "U" {
+				indexColor = magentaSGR
+			}
+			staged = styled(rowText(row.staged), indexColor)
+		}
+		if row.changed != "" {
+			changed = styled(rowText(row.changed), fileColor)
+		}
+		return staged + changed + " " + styled(label, fileColor)
+	case branchesPane:
+		if row.current {
+			return styled("* "+label, "1;"+greenSGR)
+		}
+		return "  " + styled(label, cyanSGR)
+	case commitsPane:
+		prefix := styled(rowText(shortID(row.id)), yellowSGR) + " "
+		if initials := authorInitials(row.author); initials != "" {
+			prefix += styled(rowText(initials), magentaSGR) + " "
+		}
+		return prefix + label
+	default:
+		return label
+	}
+}
+
+func authorInitials(name string) string {
+	parts := strings.Fields(name)
+	if len(parts) == 0 {
+		return ""
+	}
+	if len(parts) == 1 {
+		runes := []rune(parts[0])
+		return string(runes[:min(len(runes), 2)])
+	}
+	first, _ := utf8.DecodeRuneInString(parts[0])
+	second, _ := utf8.DecodeRuneInString(parts[1])
+	return string(first) + string(second)
 }
 
 func (a *app) stopReads() {
@@ -277,13 +343,14 @@ func (a *app) layout(g *gocui.Gui) error {
 		view.FrameRunes = roundedFrameRunes
 		view.InactiveViewSelBgColor = gocui.ColorBlack
 		view.SelBgColor, view.SelFgColor = gocui.ColorBlue, gocui.ColorWhite
+		view.SelTextColor = gocui.AttrBold
 		if a.redrawRows[pane] {
 			var list strings.Builder
 			for i, row := range a.rows[pane] {
 				if i > 0 {
 					list.WriteByte('\n')
 				}
-				list.WriteString(rowText(row.label))
+				list.WriteString(listRow(pane, row))
 			}
 			view.SetContent(list.String())
 			a.redrawRows[pane] = false
@@ -499,9 +566,9 @@ func (a *app) bindKeys() {
 		}
 		switch a.pane {
 		case filesPane:
-			if row.changed {
+			if row.changed != "" {
 				a.operate("add", "--", row.id)
-			} else if row.staged {
+			} else if row.staged != "" {
 				a.operate("reset", "HEAD", "--", row.id)
 			}
 		case branchesPane:
@@ -516,13 +583,13 @@ func (a *app) bindKeys() {
 		}
 	})
 	action('u', func() {
-		if row := a.current(); a.ready() && a.pane == filesPane && row.staged && !row.conflicted {
+		if row := a.current(); a.ready() && a.pane == filesPane && row.staged != "" && !row.conflicted {
 			a.operate("reset", "HEAD", "--", row.id)
 		}
 	})
 	bind(gocui.NewKeyName(gocui.KeyEnter), func() error {
 		row := a.current()
-		if a.ready() && a.pane == filesPane && row.changed && !row.untracked && !row.conflicted {
+		if a.ready() && a.pane == filesPane && row.changed != "" && !row.untracked && !row.conflicted {
 			return a.stageHunks(row.id)
 		}
 		return nil

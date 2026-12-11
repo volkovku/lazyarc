@@ -19,8 +19,8 @@ func TestStatusEntriesKeepBothSidesOfPartiallyStagedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []entry{
-		{id: "-new", label: " ? -new", changed: true, untracked: true},
-		{id: "file with spaces", label: "MM file with spaces", staged: true, changed: true},
+		{id: "-new", label: "-new", changed: "?", untracked: true},
+		{id: "file with spaces", label: "file with spaces", staged: "M", changed: "M"},
 	}
 	if got := result.entries(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("entries = %+v, want %+v", got, want)
