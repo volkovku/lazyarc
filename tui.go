@@ -92,17 +92,22 @@ func (a *app) configure() {
 	a.gui.SelFgColor = gocui.ColorGreen | gocui.AttrBold
 	a.gui.SelFrameColor = a.gui.SelFgColor
 	a.gui.SearchEscapeKeys = nil
-	a.gui.SetOnSelectSearchResultFunc(func(view *gocui.View, _ int) {
+	a.gui.SetOnSelectSearchResultFunc(func(view *gocui.View, index int) {
 		if view.Name() == detailView {
 			a.detailScroll = view.OriginY()
+		} else if view.Name() == paneTitles[a.pane] && index >= 0 && index < len(a.rows[a.pane]) {
+			a.focusRow(a.pane, index)
 		}
 	})
 	a.gui.SetRenderSearchStatusFunc(func(view *gocui.View, index, total int) {
+		status := "No matches"
+		if total > 0 {
+			status = fmt.Sprintf("%d/%d", index+1, total)
+		}
 		if view.Name() == detailView {
-			view.Subtitle = "No matches"
-			if total > 0 {
-				view.Subtitle = fmt.Sprintf("%d/%d", index+1, total)
-			}
+			view.Subtitle = status
+		} else {
+			view.Footer = status
 		}
 	})
 	a.gui.SetManagerFunc(a.layout)
@@ -599,25 +604,7 @@ func (a *app) layout(g *gocui.Gui) error {
 				view.TabIndex = 1
 			}
 		}
-		if a.redrawRows[pane] {
-			var list strings.Builder
-			for i, row := range a.rows[pane] {
-				if i > 0 {
-					list.WriteByte('\n')
-				}
-				if scroll := a.pathScroll; scroll != nil && pane == scroll.pane && i == scroll.index {
-					row.label = scroll.label[scroll.offset:]
-				}
-				list.WriteString(listRow(pane, row))
-			}
-			view.SetContent(list.String())
-			a.redrawRows[pane] = false
-		}
-		index := a.selected[pane]
-		lastOrigin := max(0, len(a.rows[pane])-view.InnerHeight())
-		origin := max(0, index-view.InnerHeight()+1, min(view.OriginY(), index, lastOrigin))
-		view.SetOrigin(0, origin)
-		view.SetCursor(0, index-origin)
+		a.renderList(pane, view)
 	}
 	detail, _ := g.SetView(detailView, left, 0, w-1, available-1, 0)
 	detail.Visible, detail.Title = true, a.detailTitle
@@ -639,6 +626,35 @@ func (a *app) layout(g *gocui.Gui) error {
 
 	a.layoutDialog(g, w, h)
 	return a.setFocus()
+}
+
+func (a *app) renderList(pane int, view *gocui.View) {
+	redraw := a.redrawRows[pane]
+	if redraw {
+		var list strings.Builder
+		for i, row := range a.rows[pane] {
+			if i > 0 {
+				list.WriteByte('\n')
+			}
+			if scroll := a.pathScroll; scroll != nil && pane == scroll.pane && i == scroll.index {
+				row.label = scroll.label[scroll.offset:]
+			}
+			list.WriteString(listRow(pane, row))
+		}
+		view.SetContent(list.String())
+		a.redrawRows[pane] = false
+	}
+	index := a.selected[pane]
+	lastOrigin := max(0, len(a.rows[pane])-view.InnerHeight())
+	origin := max(0, index-view.InnerHeight()+1, min(view.OriginY(), index, lastOrigin))
+	view.SetOriginY(origin)
+	view.SetCursor(0, index-origin)
+	if !view.IsSearching() {
+		view.SetOriginX(0)
+	} else if redraw {
+		view.RefreshSearch()
+		view.ClampOriginXToContent()
+	}
 }
 
 func (a *app) layoutDialog(g *gocui.Gui, w, h int) {
@@ -706,6 +722,10 @@ func (a *app) layoutDialog(g *gocui.Gui, w, h int) {
 
 func (a *app) syncPathScroll(width int) {
 	if !isFilePane(a.pane) || a.detailFocused || a.submit != nil || len(a.menu) != 0 || !a.gui.IsFocused() {
+		a.stopPathScroll()
+		return
+	}
+	if view, err := a.gui.View(paneTitles[a.pane]); err == nil && view.IsSearching() {
 		a.stopPathScroll()
 		return
 	}
@@ -795,9 +815,6 @@ func (a *app) footer() string {
 		}
 		return first + "\n" + second + " · q/Esc back"
 	}
-	if a.notice != "" {
-		return rowText(a.notice) + "\n? help · q quit"
-	}
 	first := [...]string{
 		"r refresh · f fetch · p pull · P push · U arc up",
 		"Enter view · y copy · e hunks · Space stage · c commit · d delete · D reset",
@@ -807,7 +824,17 @@ func (a *app) footer() string {
 		"Enter view patch · y copy · Esc back to commits",
 		"Space checkout · n new local branch · f fetch · [ local",
 	}
-	return first[a.pane] + "\nTab panels · 1–5 jump · ? help · q quit"
+	hint := "Tab · 1–5 panels · / search · ? help · q quit"
+	if view, err := a.gui.View(paneTitles[a.pane]); err == nil && view.IsSearching() {
+		hint = "/ search · n/N matches · Esc clear"
+		if view.Footer == "No matches" {
+			hint = "No matches · / search · Esc clear"
+		}
+	}
+	if a.notice != "" {
+		return rowText(a.notice) + "\n" + hint
+	}
+	return first[a.pane] + "\n" + hint
 }
 
 func (a *app) paneAt(slot int) int {
@@ -915,6 +942,32 @@ func (a *app) clearDetailSearch() {
 	}
 }
 
+func (a *app) openSearch(view *gocui.View) {
+	pane := a.pane
+	title := "Search"
+	if view.Name() == detailView {
+		title = "Search in preview"
+	}
+	a.ask(title, "", true, func(query string) {
+		if view.Name() == detailView {
+			a.clearDetailSearch()
+		} else {
+			a.clearListSearch(view)
+			a.stopPathScroll()
+			a.renderList(pane, view)
+		}
+		if query != "" {
+			view.Search(query, nil)
+		}
+	})
+}
+
+func (a *app) clearListSearch(view *gocui.View) {
+	view.ClearSearch()
+	view.Footer = ""
+	view.SetOriginX(0)
+}
+
 func (a *app) leaveDetail() error {
 	a.clearDetailSearch()
 	a.detailFocused = false
@@ -943,14 +996,7 @@ func (a *app) bindDetailKeys() {
 	bind(func(v *gocui.View) { a.detailScroll = max(0, v.ViewLinesHeight()-v.InnerHeight()) }, runeKey('G'), specialKey(gocui.KeyEnd))
 	bind(func(v *gocui.View) { v.ScrollLeft(8) }, runeKey('H'), specialKey(gocui.KeyArrowLeft))
 	bind(func(v *gocui.View) { v.ScrollRight(8) }, runeKey('L'), specialKey(gocui.KeyArrowRight))
-	bind(func(v *gocui.View) {
-		a.ask("Search in preview", "", true, func(query string) {
-			a.clearDetailSearch()
-			if query != "" {
-				v.Search(query, nil)
-			}
-		})
-	}, runeKey('/'))
+	bind(a.openSearch, runeKey('/'))
 
 	for _, key := range []gocui.Key{runeKey('q'), specialKey(gocui.KeyEsc), gocui.NewKeyStrMod("c", gocui.ModCtrl)} {
 		g.SetKeybinding(detailView, key, func(*gocui.Gui, *gocui.View) error { return a.leaveDetail() })
@@ -1188,6 +1234,10 @@ func (a *app) bindKeys() {
 	special(gocui.KeyPgup, func() { _, h := g.Size(); a.detailScroll = max(0, a.detailScroll-h+4) })
 	special(gocui.KeyPgdn, func() { _, h := g.Size(); a.detailScroll += max(1, h-4) })
 	special(gocui.KeyEsc, func() {
+		if view := g.CurrentView(); view != nil && view.IsSearching() {
+			a.clearListSearch(view)
+			return
+		}
 		switch a.pane {
 		case commitFilesPane:
 			a.closeCommitFiles()
@@ -1196,6 +1246,11 @@ func (a *app) bindKeys() {
 		default:
 			a.detailFocused = false
 			a.refreshPreview()
+		}
+	})
+	action('/', func() {
+		if view := g.CurrentView(); view != nil {
+			a.openSearch(view)
 		}
 	})
 	action('r', func() { a.operate() })
@@ -1422,6 +1477,7 @@ func (a *app) help() {
 j/k or ↑/↓       Select a row / scroll focused details
 Mouse click      Select a panel, row, or menu item
 Mouse wheel      Scroll the panel under the pointer
+/, n, N          Search the current panel / next / previous match
 0                Focus the preview
 PgUp / PgDn      Scroll details vertically
 H / L            Scroll details horizontally

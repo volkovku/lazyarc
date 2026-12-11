@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -305,6 +306,86 @@ esac
 	}
 	if a.pane != commitsPane || a.selected[commitsPane] != 1 || a.commit.id != "" {
 		t.Fatal("Esc should return to the same commit")
+	}
+}
+
+func TestSearchInLists(t *testing.T) {
+	for pane, title := range paneTitles {
+		t.Run(title, func(t *testing.T) {
+			gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, PlayRecording: true, Width: 80, Height: 24})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gui.Close()
+			a := &app{gui: gui, pane: pane, remoteBranches: pane == remoteBranchesPane}
+			defer a.stopPathScroll()
+			if pane == commitFilesPane {
+				a.commit = entry{id: "commit"}
+			}
+			a.loading[pane] = true
+			a.rows[pane] = []entry{
+				{id: "first", label: "first"},
+				{id: "second", label: strings.Repeat("directory/", 6) + "needle"},
+				{id: "third", label: "needle"},
+			}
+			a.redrawRows[pane] = true
+			a.configure()
+			if err := a.layout(gui); err != nil {
+				t.Fatal(err)
+			}
+
+			timeout := time.AfterFunc(5*time.Second, func() {
+				gui.Update(func(*gocui.Gui) error { return errors.New("list search test timed out") })
+			})
+			defer timeout.Stop()
+			go func() {
+				send := func(key tcell.Key, text string) {
+					event := tcell.NewEventKey(key, text, tcell.ModNone)
+					gui.WaitUntilDone(gui.ReplayKeyEvent(gocui.NewTcellKeyEventWrapper(event)))
+				}
+				check := func(row int, status string, searching bool) bool {
+					done := make(chan bool, 1)
+					gui.Update(func(*gocui.Gui) error {
+						view := gui.CurrentView()
+						wantScroll := searching && row == 1
+						ok := a.pane == pane && view.Name() == title && a.selected[pane] == row &&
+							view.IsSearching() == searching && view.Footer == status &&
+							(view.OriginX() > 0) == wantScroll
+						done <- ok
+						if !ok {
+							return fmt.Errorf("current view %q, row %d, search status %q, horizontal origin %d",
+								view.Name(), a.selected[pane], view.Footer, view.OriginX())
+						}
+						return nil
+					})
+					return <-done
+				}
+				send(tcell.KeyRune, "/")
+				for _, ch := range "needle" {
+					send(tcell.KeyRune, string(ch))
+				}
+				send(tcell.KeyEnter, "")
+				if !check(1, "1/2", true) {
+					return
+				}
+				send(tcell.KeyRune, "n")
+				if !check(2, "2/2", true) {
+					return
+				}
+				send(tcell.KeyRune, "N")
+				if !check(1, "1/2", true) {
+					return
+				}
+				send(tcell.KeyEsc, "")
+				if !check(1, "", false) {
+					return
+				}
+				send(tcell.KeyRune, "q")
+			}()
+			if err := gui.MainLoop(); !errors.Is(err, gocui.ErrQuit) {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
