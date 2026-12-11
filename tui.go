@@ -338,7 +338,7 @@ func (a *app) footer() string {
 		return rowText(a.notice) + "\n? help · q quit"
 	}
 	first := [...]string{
-		"r refresh · f fetch · p pull · P push",
+		"r refresh · f fetch · p pull · P push · U arc up",
 		"space stage/unstage · c commit · Enter hunks · s stash",
 		"space switch · n new branch · d delete · o create PR",
 		"0 focus details · PgUp/PgDn scroll",
@@ -425,6 +425,7 @@ func (a *app) bindKeys() {
 	action('f', func() { a.operate("fetch") })
 	action('p', func() { a.confirm("Pull current branch?", "pull", "--ff-only") })
 	action('P', func() { a.confirm("Push current branch?", "push") })
+	action('U', func() { a.confirm("Update current PR from trunk?", "up") })
 	action('H', func() {
 		if view, err := g.View(detailView); err == nil {
 			view.ScrollLeft(8)
@@ -572,5 +573,6 @@ Stash
 Remote
   f              Fetch current branch
   p              Pull (fast-forward only)
-  P              Push current branch`
+  P              Push current branch
+  U              Update the current PR from trunk (arc up)`
 }
