@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -39,6 +40,9 @@ func run(dir string) error {
 	app.configure()
 	app.refresh()
 	defer app.stopReads()
+	watchCtx, stopWatch := context.WithCancel(context.Background())
+	defer stopWatch()
+	go app.watchFiles(watchCtx)
 	err = gui.MainLoop()
 	if errors.Is(err, gocui.ErrQuit) {
 		return nil

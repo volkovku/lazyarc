@@ -345,7 +345,7 @@ func (g *Gui) pollEvent() GocuiEvent {
 			task = ev.task
 		}
 	} else {
-		tev = <-Screen.EventQ()
+		tev = <-g.screen.EventQ()
 	}
 
 	event := gocuiEventFromTcellEvent(tev)

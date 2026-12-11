@@ -1,7 +1,11 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +14,63 @@ import (
 
 	"lazyarc/pkg/gocui"
 )
+
+func TestWatchFilesRefreshesAnInactivePanel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Arc fixture uses a shell script")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	fakeArc := `#!/bin/sh
+test "$*" = "status --json -uall" || exit 1
+printf '%s\n' '{"status":{"untracked":[{"path":"a.txt","status":"untracked"}],"changed":[{"path":"b.txt","status":"modified"}]}}'
+`
+	if err := os.WriteFile(filepath.Join(dir, "arc"), []byte(fakeArc), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, Width: 80, Height: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gui.Close()
+	a := &app{gui: gui, repo: repository{dir: dir}, pane: branchesPane}
+	a.rows[filesPane] = []entry{{id: "b.txt", label: "b.txt", changed: "M"}, {id: "gone.txt"}}
+	a.configure()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go a.watchFiles(ctx)
+
+	timeout := time.AfterFunc(5*time.Second, func() {
+		gui.Update(func(*gocui.Gui) error { return errors.New("files did not refresh") })
+	})
+	defer timeout.Stop()
+	go func() {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				gui.UpdateContentOnlyBackground(func(*gocui.Gui) error {
+					rows := a.rows[filesPane]
+					if len(rows) == 2 && rows[0].id == "a.txt" && rows[1].id == "b.txt" {
+						return gocui.ErrQuit
+					}
+					return nil
+				})
+			}
+		}
+	}()
+	if err := gui.MainLoop(); !errors.Is(err, gocui.ErrQuit) {
+		t.Fatal(err)
+	}
+	if a.selected[filesPane] != 1 || a.pane != branchesPane {
+		t.Fatal("refresh changed the selected file or the active panel")
+	}
+}
 
 func TestHelpAndQuitKeys(t *testing.T) {
 	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, PlayRecording: true, Width: 80, Height: 24})

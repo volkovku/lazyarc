@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -46,6 +47,7 @@ type app struct {
 	promptInput                 bool
 	resetMenu                   bool
 	cancelRefresh               context.CancelFunc
+	cancelFilesPoll             context.CancelFunc
 	loading                     [paneCount]bool
 	loadErrors                  [paneCount]error
 	renderedDetail              string
@@ -73,11 +75,15 @@ func (a *app) current() entry {
 }
 
 func (a *app) refreshPreview() {
-	if a.cancelPreview != nil {
-		a.cancelPreview()
-	}
+	a.loadPreview(false)
+}
+
+func (a *app) loadPreview(keepView bool) {
+	a.stopPreview()
 	pane, row := a.pane, a.current()
-	a.detail, a.detailTitle, a.detailScroll = "", previewTitles[pane], 0
+	if !keepView {
+		a.detail, a.detailTitle, a.detailScroll = "", previewTitles[pane], 0
+	}
 	if a.loading[pane] {
 		a.detail = "Loading…"
 		return
@@ -92,7 +98,9 @@ func (a *app) refreshPreview() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancelPreview = cancel
-	a.detail = "Loading…"
+	if !keepView {
+		a.detail = "Loading…"
+	}
 	go func() {
 		readCtx, timeout := context.WithTimeout(ctx, 30*time.Second)
 		defer timeout()
@@ -110,8 +118,10 @@ func (a *app) refreshPreview() {
 		}
 		a.gui.Update(func(*gocui.Gui) error {
 			if ctx.Err() == nil {
-				a.detail = out
-				a.detailScroll = 0
+				a.stopPreview()
+				if err == nil || !keepView {
+					a.detail = out
+				}
 			}
 			return nil
 		})
@@ -250,12 +260,48 @@ func authorInitials(name string) string {
 	return string(first) + string(second)
 }
 
-func (a *app) stopReads() {
+func (a *app) stopPreview() {
 	if a.cancelPreview != nil {
 		a.cancelPreview()
+		a.cancelPreview = nil
 	}
+}
+
+func (a *app) stopReads() {
+	a.stopPreview()
 	if a.cancelRefresh != nil {
 		a.cancelRefresh()
+	}
+	if a.cancelFilesPoll != nil {
+		a.cancelFilesPoll()
+		a.cancelFilesPoll = nil
+	}
+}
+
+func (a *app) watchFiles(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			handled := make(chan struct{})
+			a.gui.UpdateContentOnlyBackground(func(*gocui.Gui) error {
+				defer close(handled)
+				if ctx.Err() == nil && !a.busy && !a.loading[filesPane] && a.cancelFilesPoll == nil {
+					pollCtx, cancel := context.WithCancel(ctx)
+					a.cancelFilesPoll = cancel
+					a.loadPane(pollCtx, filesPane, true)
+				}
+				return nil
+			})
+			select {
+			case <-handled:
+			case <-ctx.Done():
+				return
+			}
+		}
 	}
 }
 
@@ -265,17 +311,35 @@ func (a *app) refresh() {
 	a.cancelRefresh = cancel
 	for pane := range paneTitles {
 		a.loading[pane] = true
-		go func() {
-			readCtx, timeout := context.WithTimeout(ctx, 30*time.Second)
-			defer timeout()
-			rows, err := a.repo.load(readCtx, pane)
+		a.loadPane(ctx, pane, false)
+	}
+	if a.detailTitle == "" || a.detailTitle == previewTitles[a.pane] {
+		a.refreshPreview()
+	}
+}
+
+func (a *app) loadPane(ctx context.Context, pane int, poll bool) {
+	go func() {
+		readCtx, timeout := context.WithTimeout(ctx, 30*time.Second)
+		defer timeout()
+		rows, err := a.repo.load(readCtx, pane)
+		if ctx.Err() != nil {
+			return
+		}
+		a.gui.UpdateBackground(func(*gocui.Gui) error {
 			if ctx.Err() != nil {
-				return
+				return nil
 			}
-			a.gui.Update(func(*gocui.Gui) error {
-				if ctx.Err() != nil {
+			if poll {
+				a.cancelFilesPoll()
+				a.cancelFilesPoll = nil
+				if err != nil {
+					// Keep the last successful status when a background read fails.
 					return nil
 				}
+			}
+			before, hadError := a.current(), a.loadErrors[pane] != nil
+			if !slices.Equal(a.rows[pane], rows) {
 				index := a.selected[pane]
 				a.selected[pane] = min(index, max(0, len(rows)-1))
 				if old := a.rows[pane]; index < len(old) {
@@ -286,18 +350,20 @@ func (a *app) refresh() {
 						}
 					}
 				}
-				a.rows[pane], a.loading[pane], a.loadErrors[pane] = rows, false, err
+				a.rows[pane] = rows
 				a.redrawRows[pane] = true
-				if pane == a.pane && a.detailTitle == previewTitles[pane] {
+			}
+			a.loading[pane], a.loadErrors[pane] = false, err
+			if pane == a.pane && a.detailTitle == previewTitles[pane] {
+				if !poll || before != a.current() || hadError {
 					a.refreshPreview()
+				} else if before.id != "" && a.cancelPreview == nil {
+					a.loadPreview(true)
 				}
-				return nil
-			})
-		}()
-	}
-	if a.detailTitle == "" || a.detailTitle == previewTitles[a.pane] {
-		a.refreshPreview()
-	}
+			}
+			return nil
+		})
+	}()
 }
 
 func (a *app) finish(out string, err error) {
@@ -781,9 +847,7 @@ func (a *app) bindKeys() {
 }
 
 func (a *app) help() {
-	if a.cancelPreview != nil {
-		a.cancelPreview()
-	}
+	a.stopPreview()
 	a.detailTitle, a.detailScroll = "Keys", 0
 	a.detail = `Tab / Shift+Tab  Switch panels
 1–5              Jump to a panel
