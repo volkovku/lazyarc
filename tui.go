@@ -1,0 +1,556 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"lazyarc/pkg/gocui"
+)
+
+const (
+	detailView = "detail"
+	footerView = "footer"
+	promptView = "prompt"
+)
+
+var roundedFrameRunes = []rune{'─', '│', '╭', '╮', '╰', '╯'}
+
+type app struct {
+	repo                        repository
+	gui                         *gocui.Gui
+	rows                        [paneCount][]entry
+	selected                    [paneCount]int
+	pane                        int
+	detailFocused               bool
+	detail, detailTitle, notice string
+	cancelPreview               context.CancelFunc
+	detailScroll                int
+	busy                        bool
+	prompt                      string
+	submit                      func(string)
+	cancelRefresh               context.CancelFunc
+	loading                     [paneCount]bool
+	loadErrors                  [paneCount]error
+	renderedDetail              string
+	redrawRows                  [paneCount]bool
+}
+
+func (a *app) ready() bool {
+	return !a.busy && !a.loading[a.pane] && a.loadErrors[a.pane] == nil
+}
+
+func (a *app) configure() {
+	a.gui.Highlight = true
+	a.gui.SelFgColor = gocui.ColorGreen | gocui.AttrBold
+	a.gui.SelFrameColor = a.gui.SelFgColor
+	a.gui.SetManagerFunc(a.layout)
+	a.bindKeys()
+}
+
+func (a *app) current() entry {
+	if rows := a.rows[a.pane]; len(rows) > 0 {
+		return rows[a.selected[a.pane]]
+	}
+	return entry{}
+}
+
+func (a *app) refreshPreview() {
+	if a.cancelPreview != nil {
+		a.cancelPreview()
+	}
+	pane, row := a.pane, a.current()
+	a.detail, a.detailTitle, a.detailScroll = "", paneTitles[pane], 0
+	if a.loading[pane] {
+		a.detail = "Loading…"
+		return
+	}
+	if err := a.loadErrors[pane]; err != nil {
+		a.detail = terminalText(err.Error())
+		return
+	}
+	if pane != statusPane && row.id == "" {
+		a.detail = "No " + strings.ToLower(paneTitles[pane])
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.cancelPreview = cancel
+	a.detail = "Loading…"
+	go func() {
+		readCtx, timeout := context.WithTimeout(ctx, 30*time.Second)
+		defer timeout()
+		out, err := a.repo.preview(readCtx, pane, row)
+		if err != nil {
+			out = terminalText(err.Error())
+		} else {
+			hasDiff := (pane == filesPane && !row.untracked) || pane == commitsPane || pane == stashPane
+			out = previewText(out, hasDiff)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		a.gui.Update(func(*gocui.Gui) error {
+			if ctx.Err() == nil {
+				a.detail = out
+				a.detailScroll = 0
+			}
+			return nil
+		})
+	}()
+}
+
+func previewText(text string, hasDiff bool) string {
+	text = terminalText(text)
+	if !hasDiff {
+		return text
+	}
+
+	var result strings.Builder
+	result.Grow(len(text))
+	inPatch, inHunk := false, false
+	for line := range strings.SplitAfterSeq(text, "\n") {
+		style := ""
+		switch {
+		case strings.HasPrefix(line, "diff --"):
+			inPatch, inHunk = true, false
+			style = "\x1b[1m"
+		case line == "\n":
+			inPatch, inHunk = false, false
+		case inPatch && strings.HasPrefix(line, "@@"):
+			inHunk = true
+			style = "\x1b[36m"
+		case inHunk && strings.HasPrefix(line, "+"):
+			style = "\x1b[32m"
+		case inHunk && strings.HasPrefix(line, "-"):
+			style = "\x1b[31m"
+		}
+		if style == "" {
+			result.WriteString(line)
+			continue
+		}
+		content, _, hasNewline := strings.Cut(line, "\n")
+		result.WriteString(style + content + "\x1b[0m")
+		if hasNewline {
+			result.WriteByte('\n')
+		}
+	}
+	return result.String()
+}
+
+func (a *app) stopReads() {
+	if a.cancelPreview != nil {
+		a.cancelPreview()
+	}
+	if a.cancelRefresh != nil {
+		a.cancelRefresh()
+	}
+}
+
+func (a *app) refresh() {
+	a.stopReads()
+	ctx, cancel := context.WithCancel(context.Background())
+	a.cancelRefresh = cancel
+	for pane := range paneTitles {
+		a.loading[pane] = true
+		go func() {
+			readCtx, timeout := context.WithTimeout(ctx, 30*time.Second)
+			defer timeout()
+			rows, err := a.repo.load(readCtx, pane)
+			if ctx.Err() != nil {
+				return
+			}
+			a.gui.Update(func(*gocui.Gui) error {
+				if ctx.Err() != nil {
+					return nil
+				}
+				index := a.selected[pane]
+				a.selected[pane] = min(index, max(0, len(rows)-1))
+				if old := a.rows[pane]; index < len(old) {
+					for i, row := range rows {
+						if row.id == old[index].id {
+							a.selected[pane] = i
+							break
+						}
+					}
+				}
+				a.rows[pane], a.loading[pane], a.loadErrors[pane] = rows, false, err
+				a.redrawRows[pane] = true
+				if pane == a.pane && a.detailTitle != "Error" && a.detailTitle != "Keys" {
+					a.refreshPreview()
+				}
+				return nil
+			})
+		}()
+	}
+	if a.detailTitle != "Error" && a.detailTitle != "Keys" {
+		a.refreshPreview()
+	}
+}
+
+func (a *app) finish(out string, err error) {
+	a.busy = false
+	line, _, _ := strings.Cut(strings.TrimSpace(out), "\n")
+	a.notice = rowText(line)
+	if err != nil {
+		a.detail, a.detailTitle, a.detailScroll = terminalText(err.Error()), "Error", 0
+		a.notice = "Command failed · r refresh"
+	}
+	a.refresh()
+}
+
+func (a *app) operate(args ...string) {
+	if a.busy {
+		return
+	}
+	if len(args) == 0 {
+		a.notice, a.detailTitle = "", ""
+		a.refresh()
+		return
+	}
+	a.stopReads()
+	a.busy = true
+	a.notice = "Running arc " + args[0] + "…"
+	go func() {
+		out, err := a.repo.output(context.Background(), args...)
+		a.gui.Update(func(*gocui.Gui) error {
+			a.detailTitle = ""
+			a.finish(out, err)
+			return nil
+		})
+	}()
+}
+
+func (a *app) stageHunks(path string) error {
+	a.stopReads()
+	if err := a.gui.Suspend(); err != nil {
+		return err
+	}
+	cmd := a.repo.command(context.Background(), "add", "-p", "--", path)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	commandErr := cmd.Run()
+	if err := a.gui.Resume(); err != nil {
+		return err
+	}
+	a.detailTitle = ""
+	a.finish("", commandErr)
+	return nil
+}
+
+func (a *app) layout(g *gocui.Gui) error {
+	w, h := g.Size()
+	for _, view := range g.Views() {
+		view.Visible = false
+	}
+	if w < 38 || h < 19 {
+		view, _ := g.SetView("small", 0, 0, max(1, w-1), max(1, h-1), 0)
+		view.Visible, view.Frame = true, false
+		view.SetContent("Enlarge terminal")
+		g.Cursor = false
+		_, err := g.SetCurrentView("small")
+		return err
+	}
+	left := min(46, max(16, w/3))
+	available := h - 3
+	nextY := 0
+	for pane, title := range paneTitles {
+		height := 3
+		if pane != statusPane {
+			height += (available - 15) / 4
+			if pane <= (available-15)%4 {
+				height++
+			}
+		}
+		view, _ := g.SetView(title, 0, nextY, left-1, nextY+height-1, 0)
+		nextY += height
+		view.Visible, view.Highlight, view.HighlightInactive = true, true, true
+		view.Title, view.TitlePrefix = title, fmt.Sprintf("[%d]", pane+1)
+		view.FrameRunes = roundedFrameRunes
+		view.InactiveViewSelBgColor = gocui.ColorBlack
+		view.SelBgColor, view.SelFgColor = gocui.ColorBlue, gocui.ColorWhite
+		if a.redrawRows[pane] {
+			var list strings.Builder
+			for i, row := range a.rows[pane] {
+				if i > 0 {
+					list.WriteByte('\n')
+				}
+				list.WriteString(rowText(row.label))
+			}
+			view.SetContent(list.String())
+			a.redrawRows[pane] = false
+		}
+		index := a.selected[pane]
+		origin := min(index, max(0, index-view.InnerHeight()+1))
+		view.SetOrigin(0, origin)
+		view.SetCursor(0, index-origin)
+	}
+	detail, _ := g.SetView(detailView, left, 0, w-1, available-1, 0)
+	detail.Visible, detail.Title = true, a.detailTitle
+	detail.TitlePrefix, detail.FrameRunes = "[0]", roundedFrameRunes
+	// shortcut: render the current diff as a buffer, stream it if large diffs make redraws slow.
+	if a.renderedDetail != a.detail {
+		detail.SetContent(a.detail)
+		detail.SetOriginX(0)
+		a.renderedDetail = a.detail
+	}
+	a.detailScroll = min(a.detailScroll, max(0, strings.Count(a.detail, "\n")+1-detail.InnerHeight()))
+	detail.SetOriginY(a.detailScroll)
+	detail.ClampOriginXToContent()
+
+	footer, _ := g.SetView(footerView, 0, h-3, w-1, h, 0)
+	footer.Visible, footer.Frame = a.submit == nil, false
+	footer.SetContent(a.footer())
+
+	prompt, _ := g.SetView(promptView, 0, h-3, w-1, h-1, 0)
+	prompt.Visible, prompt.Editable, prompt.Title = a.submit != nil, true, a.prompt
+	prompt.FrameRunes = roundedFrameRunes
+	prompt.OnPaste = func(text string) error {
+		prompt.TextArea.TypeString(text)
+		return nil
+	}
+	g.Cursor = a.submit != nil
+	return a.setFocus()
+}
+
+func (a *app) setFocus() error {
+	focus := paneTitles[a.pane]
+	switch {
+	case a.submit != nil:
+		focus = promptView
+	case a.detailFocused:
+		focus = detailView
+	}
+	_, err := a.gui.SetCurrentView(focus)
+	return err
+}
+
+func (a *app) footer() string {
+	if a.notice != "" {
+		return rowText(a.notice) + "\n? help · q quit"
+	}
+	first := [...]string{
+		"r refresh · f fetch · p pull · P push",
+		"space stage/unstage · c commit · Enter hunks · s stash",
+		"space switch · n new branch · d delete",
+		"0 focus details · PgUp/PgDn scroll",
+		"space apply · g pop · d drop",
+	}
+	return first[a.pane] + "\nTab panels · 1–5 jump · ? help · q quit"
+}
+
+func (a *app) focus(pane int) {
+	a.detailFocused = false
+	if a.pane != pane || a.detailTitle != paneTitles[pane] {
+		a.pane = pane
+		a.refreshPreview()
+	}
+}
+
+func (a *app) move(delta int) {
+	if a.detailFocused {
+		a.detailScroll = max(0, a.detailScroll+delta)
+		return
+	}
+	index := min(max(0, a.selected[a.pane]+delta), max(0, len(a.rows[a.pane])-1))
+	if index != a.selected[a.pane] {
+		a.selected[a.pane] = index
+		a.refreshPreview()
+	}
+}
+
+func (a *app) ask(title string, submit func(string)) {
+	if a.busy {
+		return
+	}
+	view, err := a.gui.View(promptView)
+	if err != nil {
+		return
+	}
+	view.ClearTextArea()
+	view.SetOrigin(0, 0)
+	view.SetCursor(0, 0)
+	a.prompt, a.submit = title, submit
+	_ = a.setFocus()
+}
+
+func (a *app) confirm(question string, args ...string) {
+	a.ask(question+" · Enter confirm · Esc cancel", func(string) { a.operate(args...) })
+}
+
+func (a *app) bindKeys() {
+	g := a.gui
+	bind := func(key gocui.Key, handler func() error) {
+		for _, view := range append(paneTitles[:], detailView, "small") {
+			g.SetKeybinding(view, key, func(*gocui.Gui, *gocui.View) error { return handler() })
+		}
+	}
+	action := func(key rune, handler func()) {
+		bind(gocui.NewKeyRune(key), func() error { handler(); return nil })
+	}
+	special := func(key gocui.KeyName, handler func()) {
+		bind(gocui.NewKeyName(key), func() error { handler(); return nil })
+	}
+	quit := func() error {
+		if a.busy {
+			return nil
+		}
+		return gocui.ErrQuit
+	}
+	bind(gocui.NewKeyRune('q'), quit)
+	bind(gocui.NewKeyStrMod("c", gocui.ModCtrl), quit)
+
+	for pane := range paneTitles {
+		action(rune('1'+pane), func() { a.focus(pane) })
+	}
+	action('0', func() { a.detailFocused = true })
+	action('j', func() { a.move(1) })
+	action('k', func() { a.move(-1) })
+	special(gocui.KeyArrowDown, func() { a.move(1) })
+	special(gocui.KeyArrowUp, func() { a.move(-1) })
+	special(gocui.KeyTab, func() { a.focus((a.pane + 1) % paneCount) })
+	special(gocui.KeyBacktab, func() { a.focus((a.pane + paneCount - 1) % paneCount) })
+	special(gocui.KeyPgup, func() { _, h := g.Size(); a.detailScroll = max(0, a.detailScroll-h+4) })
+	special(gocui.KeyPgdn, func() { _, h := g.Size(); a.detailScroll += max(1, h-4) })
+	special(gocui.KeyEsc, func() { a.detailFocused = false; a.refreshPreview() })
+	action('r', func() { a.operate() })
+	action('f', func() { a.operate("fetch") })
+	action('p', func() { a.confirm("Pull current branch?", "pull", "--ff-only") })
+	action('P', func() { a.confirm("Push current branch?", "push") })
+	action('H', func() {
+		if view, err := g.View(detailView); err == nil {
+			view.ScrollLeft(8)
+		}
+	})
+	action('L', func() {
+		if view, err := g.View(detailView); err == nil {
+			view.ScrollRight(8)
+		}
+	})
+	action('?', a.help)
+	action('c', func() {
+		if a.pane == filesPane && a.ready() {
+			a.ask("Commit message", func(message string) {
+				if strings.TrimSpace(message) != "" {
+					a.operate("commit", "-m", message)
+				}
+			})
+		}
+	})
+	action('s', func() {
+		if a.pane == filesPane && a.ready() {
+			a.ask("Stash message (optional)", func(message string) {
+				a.operate("stash", "push", "-u", "-m", message)
+			})
+		}
+	})
+	action('n', func() {
+		if a.pane == branchesPane {
+			a.ask("New branch", func(name string) {
+				if name != "" && !strings.HasPrefix(name, "-") && strings.IndexFunc(name, func(r rune) bool { return r <= ' ' }) < 0 {
+					a.operate("checkout", "-b", name)
+				} else {
+					a.notice = "Enter a valid branch name"
+				}
+			})
+		}
+	})
+	action('g', func() {
+		if row := a.current(); a.ready() && a.pane == stashPane && row.id != "" {
+			a.confirm("Pop selected stash?", "stash", "pop", "--index", "--", row.id)
+		}
+	})
+	action('d', func() {
+		row := a.current()
+		if row.id == "" || !a.ready() {
+			return
+		}
+		switch a.pane {
+		case branchesPane:
+			a.confirm("Delete "+rowText(row.id)+"?", "branch", "-d", "--", row.id)
+		case stashPane:
+			a.confirm("Drop selected stash?", "stash", "drop", "--", row.id)
+		}
+	})
+	action(' ', func() {
+		row := a.current()
+		if row.id == "" || !a.ready() {
+			return
+		}
+		switch a.pane {
+		case filesPane:
+			if row.changed {
+				a.operate("add", "--", row.id)
+			} else if row.staged {
+				a.operate("reset", "HEAD", "--", row.id)
+			}
+		case branchesPane:
+			a.operate("checkout", "--", row.id)
+		case stashPane:
+			a.operate("stash", "apply", "--index", "--", row.id)
+		}
+	})
+	action('a', func() {
+		if a.pane == filesPane && a.ready() && len(a.rows[filesPane]) > 0 {
+			a.confirm("Stage all changed and untracked files?", "add", "-A")
+		}
+	})
+	action('u', func() {
+		if row := a.current(); a.ready() && a.pane == filesPane && row.staged && !row.conflicted {
+			a.operate("reset", "HEAD", "--", row.id)
+		}
+	})
+	bind(gocui.NewKeyName(gocui.KeyEnter), func() error {
+		row := a.current()
+		if a.ready() && a.pane == filesPane && row.changed && !row.untracked && !row.conflicted {
+			return a.stageHunks(row.id)
+		}
+		return nil
+	})
+	g.SetKeybinding(promptView, gocui.NewKeyName(gocui.KeyEsc), func(*gocui.Gui, *gocui.View) error {
+		a.submit = nil
+		return a.setFocus()
+	})
+	g.SetKeybinding(promptView, gocui.NewKeyName(gocui.KeyEnter), func(_ *gocui.Gui, v *gocui.View) error {
+		if submit := a.submit; submit != nil {
+			a.submit = nil
+			submit(v.TextArea.GetUnwrappedContent())
+		}
+		return a.setFocus()
+	})
+}
+
+func (a *app) help() {
+	if a.cancelPreview != nil {
+		a.cancelPreview()
+	}
+	a.detailTitle, a.detailScroll = "Keys", 0
+	a.detail = `Tab / Shift+Tab  Switch panels
+1–5              Jump to a panel
+j/k or ↑/↓       Select a row / scroll focused details
+0 / Esc          Focus details / return to list
+PgUp / PgDn      Scroll details vertically
+H / L            Scroll details horizontally
+r                Refresh
+q / Ctrl+C       Quit
+
+Files
+  Space          Stage unstaged changes or unstage indexed file
+  Enter          Run arc add -p for the selected file
+  a / u          Stage all / unstage selected file
+  c              Commit the index
+  s              Stash changes, including untracked files
+
+Branches
+  Space          Check out selected branch
+  n / d          Create / delete branch
+
+Stash
+  Space          Apply with index
+  g / d          Pop with index / drop
+
+Remote
+  f              Fetch current branch
+  p              Pull (fast-forward only)
+  P              Push current branch`
+}

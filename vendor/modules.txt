@@ -1,0 +1,64 @@
+# github.com/clipperhouse/displaywidth v0.11.0
+## explicit; go 1.18
+github.com/clipperhouse/displaywidth
+# github.com/clipperhouse/uax29/v2 v2.7.0
+## explicit; go 1.18
+github.com/clipperhouse/uax29/v2/graphemes
+# github.com/gdamore/encoding v1.0.1
+## explicit; go 1.9
+github.com/gdamore/encoding
+# github.com/go-errors/errors v1.5.1
+## explicit; go 1.14
+github.com/go-errors/errors
+# github.com/jesseduffield/generics v0.0.0-20250517122708-b0b4a53a6f5c
+## explicit; go 1.18
+github.com/jesseduffield/generics/maps
+github.com/jesseduffield/generics/orderedset
+github.com/jesseduffield/generics/set
+# github.com/lucasb-eyer/go-colorful v1.4.1
+## explicit; go 1.12
+github.com/lucasb-eyer/go-colorful
+# github.com/petermattis/goid v0.0.0-20250813065127-a731cc31b4fe
+## explicit; go 1.17
+github.com/petermattis/goid
+# github.com/rivo/uniseg v0.4.7
+## explicit; go 1.18
+github.com/rivo/uniseg
+# github.com/samber/lo v1.53.0
+## explicit; go 1.18
+github.com/samber/lo
+github.com/samber/lo/internal/constraints
+github.com/samber/lo/internal/xrand
+github.com/samber/lo/internal/xtime
+github.com/samber/lo/mutable
+# github.com/sasha-s/go-deadlock v0.3.9
+## explicit
+github.com/sasha-s/go-deadlock
+# github.com/stefanhaller/tcell/v3 v3.6.1-0.20261201162537-c0ad184c2262
+## explicit; go 1.26.0
+github.com/stefanhaller/tcell/v3
+github.com/stefanhaller/tcell/v3/color
+github.com/stefanhaller/tcell/v3/internal/widthutil
+github.com/stefanhaller/tcell/v3/tty
+github.com/stefanhaller/tcell/v3/vt
+# golang.org/x/sys v0.50.0
+## explicit; go 1.26.0
+golang.org/x/sys/plan9
+golang.org/x/sys/unix
+golang.org/x/sys/windows
+# golang.org/x/term v0.47.0
+## explicit; go 1.26.0
+golang.org/x/term
+# golang.org/x/text v0.43.0
+## explicit; go 1.26.0
+golang.org/x/text/cases
+golang.org/x/text/encoding
+golang.org/x/text/encoding/internal/identifier
+golang.org/x/text/internal
+golang.org/x/text/internal/language
+golang.org/x/text/internal/language/compact
+golang.org/x/text/internal/tag
+golang.org/x/text/language
+golang.org/x/text/runes
+golang.org/x/text/transform
+golang.org/x/text/unicode/norm
