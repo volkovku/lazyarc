@@ -94,6 +94,8 @@ func (a *app) refreshPreview() {
 		out, err := a.repo.preview(readCtx, pane, row)
 		if err != nil {
 			out = terminalText(err.Error())
+		} else if pane == branchesPane {
+			out = branchGraphPreview(out)
 		} else {
 			hasDiff := (pane == filesPane && !row.untracked) || pane == commitsPane || pane == stashPane
 			out = previewText(out, hasDiff)
@@ -150,6 +152,43 @@ func previewText(text string, hasDiff bool) string {
 }
 
 func styled(text, sgr string) string { return "\x1b[" + sgr + "m" + text + "\x1b[0m" }
+
+func branchGraphPreview(text string) string {
+	var result strings.Builder
+	result.Grow(len(text))
+	laneColors := [...]string{cyanSGR, magentaSGR, greenSGR, "94", redSGR}
+
+	for rawLine := range strings.SplitAfterSeq(terminalText(text), "\n") {
+		line, _, hasNewline := strings.Cut(rawLine, "\n")
+		commit := strings.TrimLeft(line, " *|/\\_.-+")
+		hash, message, hasMessage := strings.Cut(commit, " ")
+		if commit != "" && (len(hash) != 40 || strings.Trim(hash, "0123456789abcdefABCDEF") != "") {
+			result.WriteString(rawLine)
+			continue
+		}
+
+		graph := line[:len(line)-len(commit)]
+		// shortcut: colors follow graph columns, use commit ancestry if colors need to follow lanes across columns.
+		for column, char := range graph {
+			if char == ' ' {
+				result.WriteByte(' ')
+				continue
+			}
+			result.WriteString(styled(string(char), laneColors[((column+1)/2)%len(laneColors)]))
+		}
+		if hash != "" {
+			result.WriteString(styled(shortID(hash), yellowSGR))
+		}
+		if hasMessage {
+			result.WriteByte(' ')
+			result.WriteString(message)
+		}
+		if hasNewline {
+			result.WriteByte('\n')
+		}
+	}
+	return result.String()
+}
 
 func listRow(pane int, row entry) string {
 	label := rowText(row.label)

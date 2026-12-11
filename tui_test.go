@@ -57,6 +57,24 @@ func TestDiffPreviewColors(t *testing.T) {
 	}
 }
 
+func TestBranchGraphPreview(t *testing.T) {
+	first := "26a57cbcc43cb2c6a09b8f088760484fcea248b9"
+	second := "426bf956ad693a7ebd1595662b5854b98a44f1bf"
+	input := "*   " + first + " (HEAD -> topic) Merge\n" +
+		"|\\  \n" +
+		"| * " + second + " Follow up on " + first + "\n" +
+		"|/  \n" +
+		"note: \x1b[2J"
+	want := styled("*", cyanSGR) + "   " + styled("26a57cbc", yellowSGR) + " (HEAD -> topic) Merge\n" +
+		styled("|", cyanSGR) + styled("\\", magentaSGR) + "  \n" +
+		styled("|", cyanSGR) + " " + styled("*", magentaSGR) + " " + styled("426bf956", yellowSGR) + " Follow up on " + first + "\n" +
+		styled("|", cyanSGR) + styled("/", magentaSGR) + "  \n" +
+		"note: �[2J"
+	if got := branchGraphPreview(input); got != want {
+		t.Fatalf("branch graph = %q, want %q", got, want)
+	}
+}
+
 func TestPanelFramesFollowFocus(t *testing.T) {
 	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, Width: 80, Height: 24})
 	if err != nil {
