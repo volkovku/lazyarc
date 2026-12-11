@@ -23,12 +23,14 @@ const (
 	commitsPane
 	stashPane
 	paneCount
+	commitFilesPane = paneCount
+	paneStateCount  = paneCount + 1
 )
 
-var paneTitles = [paneCount]string{"Status", "Files", "Branches", "Commits", "Stash"}
+var paneTitles = [paneStateCount]string{"Status", "Files", "Branches", "Commits", "Stash", "Commit files"}
 
 type entry struct {
-	id, label, author              string
+	id, label, author, parent      string
 	staged, changed                string
 	untracked, conflicted, current bool
 }
@@ -130,13 +132,20 @@ func (r repository) load(ctx context.Context, pane int) ([]entry, error) {
 			rows = append(rows, entry{id: branch.Name, label: branch.Name, current: branch.Current})
 		}
 	case commitsPane:
-		var commits []struct{ Commit, Author, Message string }
+		var commits []struct {
+			Commit, Author, Message string
+			Parents                 []string
+		}
 		if err := r.json(ctx, &commits, "log", "--json", "-n50"); err != nil {
 			return nil, err
 		}
 		for _, commit := range commits {
 			title, _, _ := strings.Cut(commit.Message, "\n")
-			rows = append(rows, entry{id: commit.Commit, label: title, author: commit.Author})
+			row := entry{id: commit.Commit, label: title, author: commit.Author}
+			if len(commit.Parents) > 0 {
+				row.parent = commit.Parents[0]
+			}
+			rows = append(rows, row)
 		}
 	case stashPane:
 		var stashes []struct{ ID, Description string }
@@ -151,6 +160,26 @@ func (r repository) load(ctx context.Context, pane int) ([]entry, error) {
 }
 
 func shortID(id string) string { return id[:min(len(id), 8)] }
+
+func (r repository) commitFiles(ctx context.Context, commit entry) ([]entry, error) {
+	var result []struct{ Names []statusPath }
+	args := []string{"diff", "--name-status", "--json", commit.parent, commit.id}
+	if commit.parent == "" {
+		args = []string{"show", "--name-status", "--json", "--", commit.id}
+	}
+	if err := r.json(ctx, &result, args...); err != nil {
+		return nil, err
+	}
+	var rows []entry
+	for _, block := range result {
+		for _, file := range block.Names {
+			if file.Path != "" {
+				rows = append(rows, entry{id: file.Path, label: file.Path, changed: statusLetter(file.Status)})
+			}
+		}
+	}
+	return rows, nil
+}
 
 func (s statusResult) entries() []entry {
 	type marks struct{ index, worktree string }
@@ -205,7 +234,7 @@ func statusLetter(status string) string {
 	}
 }
 
-func (r repository) preview(ctx context.Context, pane int, row entry) (string, error) {
+func (r repository) preview(ctx context.Context, pane int, row, commit entry) (string, error) {
 	switch pane {
 	case statusPane:
 		out, err := r.output(ctx, "status", "--branch")
@@ -236,6 +265,11 @@ func (r repository) preview(ctx context.Context, pane int, row entry) (string, e
 		return r.output(ctx, "log", "--no-color", "--oneline", "--graph", "-n30", "--", row.id)
 	case commitsPane:
 		return r.output(ctx, "show", "--no-color", "--git", "--", row.id)
+	case commitFilesPane:
+		if commit.parent == "" {
+			return r.output(ctx, "show", "--no-color", "--git", "--relative=/"+row.id, "--", commit.id)
+		}
+		return r.output(ctx, "diff", "--no-color", "--git", commit.parent, commit.id, "--", row.id)
 	case stashPane:
 		return r.output(ctx, "stash", "show", "--git", "-u", "--", row.id)
 	}

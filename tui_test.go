@@ -104,6 +104,102 @@ func TestHelpAndQuitKeys(t *testing.T) {
 	}
 }
 
+func TestBrowseCommitFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Arc fixture uses a shell script")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	fakeArc := `#!/bin/sh
+case "$1" in
+  show)
+    test "$5" = "current" || exit 1
+    ;;
+  diff)
+    test "$4" = "parent" && test "$5" = "current" || exit 1
+    if [ "$2" = "--name-status" ]; then
+      test "$#" -eq 5 || exit 1
+      printf '%s\n' '[{"names":[{"path":"added.txt","status":"new file"},{"path":"deleted file.txt","status":"deleted"}]}]'
+    else
+      test "$#" -eq 7 && test "$6" = "--" || exit 1
+      printf 'diff --git a/%s b/%s\n@@ -1 +1 @@\n-file patch\n' "$7" "$7"
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "arc"), []byte(fakeArc), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, PlayRecording: true, Width: 80, Height: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gui.Close()
+	a := &app{gui: gui, repo: repository{dir: dir}, pane: commitsPane}
+	a.rows[commitsPane] = []entry{{id: "other"}, {id: "current", parent: "parent"}}
+	a.selected[commitsPane] = 1
+	a.configure()
+	if err := a.layout(gui); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	defer a.stopReads()
+	timeout := context.AfterFunc(ctx, func() {
+		gui.Update(func(*gocui.Gui) error { return errors.New("commit files did not open") })
+	})
+	defer timeout()
+	go func() {
+		send := func(key tcell.Key, text string) {
+			event := gocui.NewTcellKeyEventWrapper(tcell.NewEventKey(key, text, tcell.ModNone))
+			gui.WaitUntilDone(gui.ReplayKeyEvent(event))
+		}
+		waitForPatch := func(path string) bool {
+			ticker := time.NewTicker(20 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return false
+				case <-ticker.C:
+					ready := make(chan bool, 1)
+					gui.UpdateContentOnlyBackground(func(*gocui.Gui) error {
+						ready <- a.pane == commitFilesPane && a.current().id == path &&
+							strings.Contains(a.detail, "diff --git a/"+path+" b/"+path)
+						return nil
+					})
+					select {
+					case <-ctx.Done():
+						return false
+					case ok := <-ready:
+						if ok {
+							return true
+						}
+					}
+				}
+			}
+		}
+		send(tcell.KeyEnter, "")
+		if !waitForPatch("added.txt") {
+			return
+		}
+		send(tcell.KeyDown, "")
+		if !waitForPatch("deleted file.txt") {
+			return
+		}
+		send(tcell.KeyEsc, "")
+		send(tcell.KeyRune, "q")
+	}()
+	if err := gui.MainLoop(); !errors.Is(err, gocui.ErrQuit) {
+		t.Fatal(err)
+	}
+	if a.pane != commitsPane || a.selected[commitsPane] != 1 || a.commit.id != "" {
+		t.Fatal("Esc should return to the same commit")
+	}
+}
+
 func TestMouseNavigationAndDialogs(t *testing.T) {
 	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, PlayRecording: true, Width: 80, Height: 24})
 	if err != nil {

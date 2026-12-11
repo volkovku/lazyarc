@@ -21,7 +21,7 @@ const (
 )
 
 var roundedFrameRunes = []rune{'─', '│', '╭', '╮', '╰', '╯'}
-var previewTitles = [paneCount]string{"Working tree", "Diff", "Branch history", "Commit details", "Stash changes"}
+var previewTitles = [paneStateCount]string{"Working tree", "Diff", "Branch history", "Commit details", "Stash changes", "Patch"}
 
 const (
 	redSGR     = "31"
@@ -34,9 +34,10 @@ const (
 type app struct {
 	repo                        repository
 	gui                         *gocui.Gui
-	rows                        [paneCount][]entry
-	selected                    [paneCount]int
+	rows                        [paneStateCount][]entry
+	selected                    [paneStateCount]int
 	pane                        int
+	commit                      entry
 	detailFocused               bool
 	detail, detailTitle, notice string
 	cancelPreview               context.CancelFunc
@@ -48,10 +49,11 @@ type app struct {
 	resetMenu                   bool
 	cancelRefresh               context.CancelFunc
 	cancelFilesPoll             context.CancelFunc
-	loading                     [paneCount]bool
-	loadErrors                  [paneCount]error
+	cancelCommitFiles           context.CancelFunc
+	loading                     [paneStateCount]bool
+	loadErrors                  [paneStateCount]error
 	renderedDetail              string
-	redrawRows                  [paneCount]bool
+	redrawRows                  [paneStateCount]bool
 }
 
 func (a *app) ready() bool {
@@ -82,7 +84,7 @@ func (a *app) refreshPreview() {
 
 func (a *app) loadPreview(keepView bool) {
 	a.stopPreview()
-	pane, row := a.pane, a.current()
+	pane, row, commit := a.pane, a.current(), a.commit
 	if !keepView {
 		a.detail, a.detailTitle, a.detailScroll = "", previewTitles[pane], 0
 	}
@@ -106,13 +108,13 @@ func (a *app) loadPreview(keepView bool) {
 	go func() {
 		readCtx, timeout := context.WithTimeout(ctx, 30*time.Second)
 		defer timeout()
-		out, err := a.repo.preview(readCtx, pane, row)
+		out, err := a.repo.preview(readCtx, pane, row, commit)
 		if err != nil {
 			out = terminalText(err.Error())
 		} else if pane == branchesPane {
 			out = branchGraphPreview(out)
 		} else {
-			hasDiff := (pane == filesPane && !row.untracked) || pane == commitsPane || pane == stashPane
+			hasDiff := (pane == filesPane && !row.untracked) || pane == commitsPane || pane == stashPane || pane == commitFilesPane
 			out = previewText(out, hasDiff)
 		}
 		if ctx.Err() != nil {
@@ -243,6 +245,20 @@ func listRow(pane int, row entry) string {
 			prefix += styled(rowText(initials), magentaSGR) + " "
 		}
 		return prefix + label
+	case commitFilesPane:
+		if row.changed == "" {
+			return label
+		}
+		color := yellowSGR
+		switch row.changed {
+		case "A":
+			color = greenSGR
+		case "D":
+			color = redSGR
+		case "R", "C":
+			color = cyanSGR
+		}
+		return styled(rowText(row.changed), color) + " " + label
 	default:
 		return label
 	}
@@ -278,6 +294,9 @@ func (a *app) stopReads() {
 		a.cancelFilesPoll()
 		a.cancelFilesPoll = nil
 	}
+	if a.cancelCommitFiles != nil {
+		a.cancelCommitFiles()
+	}
 }
 
 func (a *app) watchFiles(ctx context.Context) {
@@ -311,9 +330,12 @@ func (a *app) refresh() {
 	a.stopReads()
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancelRefresh = cancel
-	for pane := range paneTitles {
+	for pane := range paneCount {
 		a.loading[pane] = true
 		a.loadPane(ctx, pane, false)
+	}
+	if a.commit.id != "" {
+		a.loadCommitFiles()
 	}
 	if a.detailTitle == "" || a.detailTitle == previewTitles[a.pane] {
 		a.refreshPreview()
@@ -321,10 +343,17 @@ func (a *app) refresh() {
 }
 
 func (a *app) loadPane(ctx context.Context, pane int, poll bool) {
+	commit := a.commit
 	go func() {
 		readCtx, timeout := context.WithTimeout(ctx, 30*time.Second)
 		defer timeout()
-		rows, err := a.repo.load(readCtx, pane)
+		var rows []entry
+		var err error
+		if pane == commitFilesPane {
+			rows, err = a.repo.commitFiles(readCtx, commit)
+		} else {
+			rows, err = a.repo.load(readCtx, pane)
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -366,6 +395,37 @@ func (a *app) loadPane(ctx context.Context, pane int, poll bool) {
 			return nil
 		})
 	}()
+}
+
+func (a *app) loadCommitFiles() {
+	if a.cancelCommitFiles != nil {
+		a.cancelCommitFiles()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.cancelCommitFiles = cancel
+	a.loading[commitFilesPane] = true
+	a.loadPane(ctx, commitFilesPane, false)
+}
+
+func (a *app) openCommitFiles() {
+	if a.pane != commitsPane || !a.ready() || a.current().id == "" {
+		return
+	}
+	a.commit = a.current()
+	a.rows[commitFilesPane] = nil
+	a.selected[commitFilesPane] = 0
+	a.redrawRows[commitFilesPane] = true
+	a.loadCommitFiles()
+	a.focus(commitFilesPane)
+}
+
+func (a *app) closeCommitFiles() {
+	if a.cancelCommitFiles != nil {
+		a.cancelCommitFiles()
+		a.cancelCommitFiles = nil
+	}
+	a.commit = entry{}
+	a.focus(commitsPane)
 }
 
 func (a *app) finish(out string, err error) {
@@ -458,18 +518,20 @@ func (a *app) layout(g *gocui.Gui) error {
 	left := min(46, max(16, w/3))
 	available := h - 3
 	nextY := 0
-	for pane, title := range paneTitles {
+	for slot := range paneCount {
+		pane := a.paneAt(slot)
+		title := paneTitles[pane]
 		height := 3
 		if pane != statusPane {
 			height += (available - 15) / 4
-			if pane <= (available-15)%4 {
+			if slot <= (available-15)%4 {
 				height++
 			}
 		}
 		view, _ := g.SetView(title, 0, nextY, left-1, nextY+height-1, 0)
 		nextY += height
 		view.Visible, view.Highlight, view.HighlightInactive = true, true, true
-		view.Title, view.TitlePrefix = title, fmt.Sprintf("[%d]", pane+1)
+		view.Title, view.TitlePrefix = title, fmt.Sprintf("[%d]", slot+1)
 		view.FrameRunes = roundedFrameRunes
 		view.InactiveViewSelBgColor = gocui.ColorBlack
 		view.SelBgColor, view.SelFgColor = gocui.ColorBlue, gocui.ColorWhite
@@ -587,14 +649,31 @@ func (a *app) footer() string {
 		"r refresh · f fetch · p pull · P push · U arc up",
 		"space stage/unstage · c commit · d delete · D reset",
 		"space switch · n new branch · d delete · o create PR",
-		"0 focus details · PgUp/PgDn scroll",
+		"Enter commit files · 0 focus details",
 		"space apply · g pop · d drop",
+		"Esc back to commits · 0 focus patch",
 	}
 	return first[a.pane] + "\nTab panels · 1–5 jump · ? help · q quit"
 }
 
-func (a *app) focus(pane int) {
+func (a *app) paneAt(slot int) int {
+	if slot == commitsPane && a.commit.id != "" {
+		return commitFilesPane
+	}
+	return slot
+}
+
+func (a *app) focus(slot int) {
+	pane := a.paneAt(slot)
 	a.focusRow(pane, a.selected[pane])
+}
+
+func (a *app) cyclePane(step int) {
+	slot := a.pane
+	if slot == commitFilesPane {
+		slot = commitsPane
+	}
+	a.focus((slot + step + paneCount) % paneCount)
 }
 
 func (a *app) focusRow(pane, index int) {
@@ -644,6 +723,11 @@ func (a *app) bindMouse() {
 			if row >= 0 && row < view.InnerHeight() && column >= 0 && column < view.InnerWidth() &&
 				opts.Y < len(a.rows[pane]) {
 				index = opts.Y
+				a.focusRow(pane, index)
+				if pane == commitsPane && opts.IsDoubleClick {
+					a.openCommitFiles()
+				}
+				return
 			}
 			a.focusRow(pane, index)
 		})
@@ -743,7 +827,7 @@ func (a *app) bindKeys() {
 		g.SetKeybinding("small", key, func(*gocui.Gui, *gocui.View) error { return quit() })
 	}
 
-	for pane := range paneTitles {
+	for pane := range paneCount {
 		action(rune('1'+pane), func() { a.focus(pane) })
 	}
 	action('0', func() { a.detailFocused = true })
@@ -751,11 +835,18 @@ func (a *app) bindKeys() {
 	action('k', func() { a.move(-1) })
 	special(gocui.KeyArrowDown, func() { a.move(1) })
 	special(gocui.KeyArrowUp, func() { a.move(-1) })
-	special(gocui.KeyTab, func() { a.focus((a.pane + 1) % paneCount) })
-	special(gocui.KeyBacktab, func() { a.focus((a.pane + paneCount - 1) % paneCount) })
+	special(gocui.KeyTab, func() { a.cyclePane(1) })
+	special(gocui.KeyBacktab, func() { a.cyclePane(-1) })
 	special(gocui.KeyPgup, func() { _, h := g.Size(); a.detailScroll = max(0, a.detailScroll-h+4) })
 	special(gocui.KeyPgdn, func() { _, h := g.Size(); a.detailScroll += max(1, h-4) })
-	special(gocui.KeyEsc, func() { a.detailFocused = false; a.refreshPreview() })
+	special(gocui.KeyEsc, func() {
+		if a.pane == commitFilesPane && !a.detailFocused {
+			a.closeCommitFiles()
+			return
+		}
+		a.detailFocused = false
+		a.refreshPreview()
+	})
 	action('r', func() { a.operate() })
 	action('f', func() { a.operate("fetch") })
 	action('p', func() { a.confirm("Pull current branch?", "", "pull", "--ff-only") })
@@ -867,6 +958,10 @@ func (a *app) bindKeys() {
 		}
 	})
 	bind(gocui.NewKeyName(gocui.KeyEnter), func() error {
+		if a.pane == commitsPane {
+			a.openCommitFiles()
+			return nil
+		}
 		row := a.current()
 		if a.ready() && a.pane == filesPane && row.changed != "" && !row.untracked && !row.conflicted {
 			return a.stageHunks(row.id)
@@ -967,6 +1062,10 @@ Branches
   Space          Check out selected branch
   n / d          Create / delete branch
   o              Create a PR from the current branch and push its commits
+
+Commits
+  Enter          Browse files changed by the selected commit
+  Esc            Return from the file list to commits
 
 Stash
   Space          Apply with index
