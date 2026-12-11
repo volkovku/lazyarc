@@ -1979,17 +1979,13 @@ func (g *Gui) dispatchMouseEvent(ev *GocuiEvent) error {
 	newY := newCy + v.oy
 	// if view is editable don't go further than the furthest character for that line
 	if v.Editable {
-		if newY < 0 {
-			newY = 0
-			newCy = -v.oy
-		} else if newY >= len(v.buf.lines) {
-			newY = len(v.buf.lines) - 1
-			newCy = newY - v.oy
-		}
-
+		newY = max(0, min(newY, len(v.buf.lines)-1))
+		newCy = newY - v.oy
 		visibleLineWidth := 0
-		for _, c := range v.buf.lines[newY].cells {
-			visibleLineWidth += c.width
+		if len(v.buf.lines) > 0 {
+			for _, c := range v.buf.lines[newY].cells {
+				visibleLineWidth += c.width
+			}
 		}
 		if visibleLineWidth < newX {
 			newX = visibleLineWidth

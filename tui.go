@@ -60,11 +60,13 @@ func (a *app) ready() bool {
 
 func (a *app) configure() {
 	a.gui.Highlight = true
+	a.gui.Mouse = true
 	a.gui.ShowListFooter = true
 	a.gui.SelFgColor = gocui.ColorGreen | gocui.AttrBold
 	a.gui.SelFrameColor = a.gui.SelFgColor
 	a.gui.SetManagerFunc(a.layout)
 	a.bindKeys()
+	a.bindMouse()
 }
 
 func (a *app) current() entry {
@@ -484,7 +486,8 @@ func (a *app) layout(g *gocui.Gui) error {
 			a.redrawRows[pane] = false
 		}
 		index := a.selected[pane]
-		origin := min(index, max(0, index-view.InnerHeight()+1))
+		lastOrigin := max(0, len(a.rows[pane])-view.InnerHeight())
+		origin := max(0, index-view.InnerHeight()+1, min(view.OriginY(), index, lastOrigin))
 		view.SetOrigin(0, origin)
 		view.SetCursor(0, index-origin)
 	}
@@ -591,9 +594,14 @@ func (a *app) footer() string {
 }
 
 func (a *app) focus(pane int) {
+	a.focusRow(pane, a.selected[pane])
+}
+
+func (a *app) focusRow(pane, index int) {
 	a.detailFocused = false
-	if a.pane != pane || a.detailTitle != previewTitles[pane] {
+	if a.pane != pane || a.selected[pane] != index || a.detailTitle != previewTitles[pane] {
 		a.pane = pane
+		a.selected[pane] = index
 		a.refreshPreview()
 	}
 }
@@ -605,8 +613,72 @@ func (a *app) move(delta int) {
 	}
 	index := min(max(0, a.selected[a.pane]+delta), max(0, len(a.rows[a.pane])-1))
 	if index != a.selected[a.pane] {
-		a.selected[a.pane] = index
-		a.refreshPreview()
+		a.focusRow(a.pane, index)
+	}
+}
+
+func (a *app) bindMouse() {
+	g := a.gui
+	g.ShouldHandleMouseEvent = func(view *gocui.View, _ gocui.KeyName) bool {
+		return (a.submit == nil && !a.resetMenu) || view.Name() == dialogView || view.Name() == promptView
+	}
+	bind := func(name string, key gocui.KeyName, handler func(*gocui.View, gocui.ViewMouseBindingOpts)) {
+		g.SetViewClickBinding(&gocui.ViewMouseBinding{
+			ViewName: name,
+			Key:      key,
+			Handler: func(opts gocui.ViewMouseBindingOpts) error {
+				view, err := g.View(name)
+				if err != nil {
+					return err
+				}
+				handler(view, opts)
+				return nil
+			},
+		})
+	}
+	for pane, name := range paneTitles {
+		bind(name, gocui.MouseLeft, func(view *gocui.View, opts gocui.ViewMouseBindingOpts) {
+			index := a.selected[pane]
+			row := opts.Y - view.OriginY()
+			column := opts.X - view.OriginX()
+			if row >= 0 && row < view.InnerHeight() && column >= 0 && column < view.InnerWidth() &&
+				opts.Y < len(a.rows[pane]) {
+				index = opts.Y
+			}
+			a.focusRow(pane, index)
+		})
+		bind(name, gocui.MouseWheelUp, func(view *gocui.View, _ gocui.ViewMouseBindingOpts) {
+			a.scrollList(pane, view, -3)
+		})
+		bind(name, gocui.MouseWheelDown, func(view *gocui.View, _ gocui.ViewMouseBindingOpts) {
+			a.scrollList(pane, view, 3)
+		})
+	}
+	bind(detailView, gocui.MouseLeft, func(*gocui.View, gocui.ViewMouseBindingOpts) {
+		a.detailFocused = true
+	})
+	bind(detailView, gocui.MouseWheelUp, func(*gocui.View, gocui.ViewMouseBindingOpts) {
+		a.detailScroll = max(0, a.detailScroll-3)
+	})
+	bind(detailView, gocui.MouseWheelDown, func(*gocui.View, gocui.ViewMouseBindingOpts) {
+		a.detailScroll += 3
+	})
+	bind(detailView, gocui.MouseWheelLeft, func(view *gocui.View, _ gocui.ViewMouseBindingOpts) { view.ScrollLeft(8) })
+	bind(detailView, gocui.MouseWheelRight, func(view *gocui.View, _ gocui.ViewMouseBindingOpts) { view.ScrollRight(8) })
+	bind(dialogView, gocui.MouseWheelUp, func(view *gocui.View, _ gocui.ViewMouseBindingOpts) { view.ScrollUp(3) })
+	bind(dialogView, gocui.MouseWheelDown, func(view *gocui.View, _ gocui.ViewMouseBindingOpts) { view.ScrollDown(3) })
+}
+
+func (a *app) scrollList(pane int, view *gocui.View, delta int) {
+	height := view.InnerHeight()
+	origin := max(0, min(view.OriginY()+delta, len(a.rows[pane])-height))
+	view.SetOriginY(origin)
+	index := max(origin, min(a.selected[pane], origin+height-1))
+	if index != a.selected[pane] {
+		a.selected[pane] = index
+		if a.pane == pane && a.detailTitle == previewTitles[pane] {
+			a.refreshPreview()
+		}
 	}
 }
 
@@ -806,24 +878,46 @@ func (a *app) bindKeys() {
 		a.resetMenu = false
 		return a.setFocus()
 	})
-	resetOption := func(key rune, handler func()) {
-		g.SetKeybinding(dialogView, gocui.NewKeyRune(key), func(*gocui.Gui, *gocui.View) error {
+	resetOptions := []struct {
+		key rune
+		run func()
+	}{
+		{'x', func() {
+			a.ask("Discard all changes?", "Deletes untracked files and directories.", false, func(string) {
+				a.runCommands([]string{"reset", "--hard", "HEAD"}, []string{"clean", "-d"})
+			})
+		}},
+		{'h', func() {
+			a.confirm("Reset tracked files?", "Discards staged and unstaged changes.", "reset", "--hard", "HEAD")
+		}},
+		{'c', func() {
+			a.confirm("Delete untracked files?", "Includes untracked directories.", "clean", "-d")
+		}},
+	}
+	for _, option := range resetOptions {
+		g.SetKeybinding(dialogView, gocui.NewKeyRune(option.key), func(*gocui.Gui, *gocui.View) error {
 			if a.resetMenu {
-				handler()
+				option.run()
 			}
 			return nil
 		})
 	}
-	resetOption('x', func() {
-		a.ask("Discard all changes?", "Deletes untracked files and directories.", false, func(string) {
-			a.runCommands([]string{"reset", "--hard", "HEAD"}, []string{"clean", "-d"})
-		})
-	})
-	resetOption('h', func() {
-		a.confirm("Reset tracked files?", "Discards staged and unstaged changes.", "reset", "--hard", "HEAD")
-	})
-	resetOption('c', func() {
-		a.confirm("Delete untracked files?", "Includes untracked directories.", "clean", "-d")
+	g.SetViewClickBinding(&gocui.ViewMouseBinding{
+		ViewName: dialogView,
+		Key:      gocui.MouseLeft,
+		Handler: func(opts gocui.ViewMouseBindingOpts) error {
+			// The first content row of a dialog is padding.
+			if a.resetMenu && opts.X >= 0 && opts.Y >= 1 && opts.Y <= len(resetOptions) {
+				dialog, err := g.View(dialogView)
+				if err != nil {
+					return err
+				}
+				if opts.X < dialog.InnerWidth() {
+					resetOptions[opts.Y-1].run()
+				}
+			}
+			return nil
+		},
 	})
 	g.SetKeybinding(dialogView, gocui.NewKeyName(gocui.KeyEnter), func(g *gocui.Gui, _ *gocui.View) error {
 		if submit := a.submit; submit != nil {
@@ -852,6 +946,8 @@ func (a *app) help() {
 	a.detail = `Tab / Shift+Tab  Switch panels
 1–5              Jump to a panel
 j/k or ↑/↓       Select a row / scroll focused details
+Mouse click      Select a panel, row, or menu item
+Mouse wheel      Scroll the panel under the pointer
 0 / Esc          Focus details / return to list
 PgUp / PgDn      Scroll details vertically
 H / L            Scroll details horizontally

@@ -104,6 +104,115 @@ func TestHelpAndQuitKeys(t *testing.T) {
 	}
 }
 
+func TestMouseNavigationAndDialogs(t *testing.T) {
+	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, PlayRecording: true, Width: 80, Height: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gui.Close()
+
+	a := &app{gui: gui, pane: filesPane}
+	a.loading[filesPane], a.loading[branchesPane] = true, true
+	a.rows[filesPane] = []entry{{id: "a"}, {id: "b"}, {id: "c"}, {id: "d"}, {id: "e"}, {id: "f"}, {id: "g"}}
+	a.rows[branchesPane] = []entry{{id: "trunk"}, {id: "topic"}}
+	a.configure()
+	if err := a.layout(gui); err != nil {
+		t.Fatal(err)
+	}
+	files, _ := gui.View(paneTitles[filesPane])
+	branches, _ := gui.View(paneTitles[branchesPane])
+	detail, _ := gui.View(detailView)
+	dialog, _ := gui.View(dialogView)
+	prompt, _ := gui.View(promptView)
+	fileX, fileY, _, _ := files.Dimensions()
+	branchX, branchY, _, _ := branches.Dimensions()
+	detailX, detailY, _, _ := detail.Dimensions()
+
+	timeout := time.AfterFunc(5*time.Second, func() {
+		gui.Update(func(*gocui.Gui) error { return errors.New("mouse test timed out") })
+	})
+	defer timeout.Stop()
+	go func() {
+		mouse := func(x, y int, button tcell.ButtonMask) {
+			event := gocui.NewTcellMouseEventWrapper(tcell.NewEventMouse(x, y, button, tcell.ModNone))
+			gui.ReplayMouseEvent(event)
+			gui.WaitUntilIdle()
+		}
+		click := func(x, y int) {
+			mouse(x, y, tcell.Button1)
+			mouse(x, y, tcell.ButtonNone)
+		}
+		check := func(f func() error) bool {
+			done := make(chan bool, 1)
+			gui.Update(func(*gocui.Gui) error {
+				err := f()
+				done <- err == nil
+				return err
+			})
+			return <-done
+		}
+
+		click(branchX+2, branchY+2)
+		mouse(fileX+2, fileY+1, tcell.WheelDown)
+		if !check(func() error {
+			if a.pane != branchesPane || a.selected[branchesPane] != 1 || files.OriginY() != 3 {
+				return errors.New("click should select the second branch and wheel should scroll Files without taking focus")
+			}
+			return nil
+		}) {
+			return
+		}
+		click(fileX+2, fileY+2)
+		if !check(func() error {
+			if a.pane != filesPane || a.selected[filesPane] != 4 {
+				return errors.New("click should select the correct row in the scrolled list")
+			}
+			a.detail = strings.Repeat("a preview line\n", 30)
+			return a.layout(gui)
+		}) {
+			return
+		}
+		click(detailX+2, detailY+2)
+		mouse(detailX+2, detailY+2, tcell.WheelDown)
+		var dialogX, dialogY int
+		if !check(func() error {
+			if !a.detailFocused || a.detailScroll != 3 {
+				return errors.New("click and wheel should focus and scroll the preview")
+			}
+			a.openResetMenu()
+			err := a.layout(gui)
+			dialogX, dialogY, _, _ = dialog.Dimensions()
+			return err
+		}) {
+			return
+		}
+		click(branchX+2, branchY+1)
+		click(dialogX+2, dialogY+2)
+		var inputX, inputY int
+		if !check(func() error {
+			if a.pane != filesPane || a.resetMenu || a.submit == nil || a.busy || a.promptTitle != "Discard all changes?" {
+				return errors.New("the dialog should block clicks behind it and open confirmation when an option is clicked")
+			}
+			a.ask("Commit message", "", true, func(string) {})
+			err := a.layout(gui)
+			inputX, inputY, _, _ = prompt.Dimensions()
+			return err
+		}) {
+			return
+		}
+		click(inputX+2, inputY+1)
+		gui.Update(func(*gocui.Gui) error {
+			if gui.CurrentView() != prompt || prompt.TextArea.GetUnwrappedContent() != "" {
+				return errors.New("clicking an empty field should keep it focused")
+			}
+			return gocui.ErrQuit
+		})
+	}()
+	if err := gui.MainLoop(); !errors.Is(err, gocui.ErrQuit) {
+		t.Fatal(err)
+	}
+}
+
 func TestDiffPreviewColors(t *testing.T) {
 	input := "Unstaged\n\ndiff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+++new\n\nStaged\n"
 	want := "Unstaged\n\n\x1b[1mdiff --git a/file b/file\x1b[0m\n--- a/file\n+++ b/file\n" +
