@@ -222,6 +222,8 @@ type View struct {
 	showInclusionGutter  bool
 	inclusionGutterMarks []bool
 
+	rightLabels []string
+
 	// If Frame is true, a border will be drawn around the view.
 	Frame bool
 
@@ -610,7 +612,7 @@ func (v *View) ScrollSidewaysToCurrentSearchResult() {
 // isn't on screen. A match without a position in its line has nothing to scroll to.
 func (v *View) scrollSidewaysToSearchResult(pos SearchPosition) {
 	if pos.XStart >= 0 {
-		v.scrollColumnsIntoView(pos.XStart, pos.XEnd)
+		v.scrollColumnsIntoView(pos)
 	}
 }
 
@@ -1071,6 +1073,24 @@ func (v *View) InnerHeight() int {
 // Name returns the name of the view.
 func (v *View) Name() string {
 	return v.name
+}
+
+// SetRightLabels pins printable ASCII labels to the right of each content line.
+// The labels stay fixed when the content scrolls horizontally.
+func (v *View) SetRightLabels(labels []string) {
+	v.writeMutex.Lock()
+	defer v.writeMutex.Unlock()
+	if !slices.Equal(v.rightLabels, labels) {
+		v.rightLabels = labels
+		v.needsRedraw = true
+	}
+}
+
+func (v *View) rightLabel(line, width int) string {
+	if !v.Wrap && line >= 0 && line < len(v.rightLabels) && len(v.rightLabels[line]) < width {
+		return v.rightLabels[line]
+	}
+	return ""
 }
 
 // SetInclusionGutter shows or hides a column reserved at the left of every line, in
@@ -2127,6 +2147,11 @@ func (v *View) draw(isWindowFocused bool) {
 
 	for y := 0; y < maxY && start+y < viewLineCount; y++ {
 		vline, _ := v.viewLineAt(start + y)
+		label := v.rightLabel(vline.linesY, maxX-gutterWidth)
+		contentEnd := maxX
+		if label != "" {
+			contentEnd -= len(label) + 1
+		}
 
 		// Decide the colors used for cells past the end of vline.line:
 		// the source line's trailingFillAttributes (set by '\x1b[K') if
@@ -2157,7 +2182,7 @@ func (v *View) draw(isWindowFocused bool) {
 		cellIdx := 0
 
 		var c cell
-		for x < maxX {
+		for x < contentEnd {
 			if x < gutterWidth && cellIdx >= len(vline.line) {
 				// no more characters to write so we're only going to be printing empty cells
 				// past this point
@@ -2182,7 +2207,7 @@ func (v *View) draw(isWindowFocused bool) {
 			// A terminal can't show half of a double-width character, so one that is cut
 			// off by the left or right edge shows as a blank in the column of it that is
 			// on screen.
-			if x < gutterWidth || x+c.width > maxX {
+			if x < gutterWidth || x+c.width > contentEnd {
 				c.chr = " "
 				c.width = 1
 				x = max(x, gutterWidth)
@@ -2206,6 +2231,12 @@ func (v *View) draw(isWindowFocused bool) {
 
 			x += c.width
 			cellIdx++
+		}
+		if label != "" {
+			v.setCharacter(contentEnd, y, " ", 1, v.FgColor, v.BgColor, isWindowFocused, noSearchMatch, false)
+			for i := range len(label) {
+				v.setCharacter(contentEnd+1+i, y, label[i:i+1], 1, v.FgColor, v.BgColor, isWindowFocused, noSearchMatch, false)
+			}
 		}
 	}
 }
@@ -3088,11 +3119,15 @@ func (v *View) ScrollRight(amount int) {
 // goes back to the left edge; otherwise xStart ends up a third of the way across, so
 // that some of what comes before it is on screen too. Only a view that doesn't wrap
 // has columns off screen.
-func (v *View) scrollColumnsIntoView(xStart, xEnd int) {
+func (v *View) scrollColumnsIntoView(pos SearchPosition) {
 	v.writeMutex.Lock()
 	defer v.writeMutex.Unlock()
 
 	width := v.InnerWidth() - v.inclusionGutterWidth()
+	if label := v.rightLabel(pos.Y, width); label != "" {
+		width -= len(label) + 1
+	}
+	xStart, xEnd := pos.XStart, pos.XEnd
 	if xStart >= v.ox && xEnd <= v.ox+width {
 		return
 	}
@@ -3119,17 +3154,20 @@ func (v *View) ClampOriginXToContent() {
 	}
 
 	v.refreshViewLinesIfNeeded()
-	widest := 0
+	maxOrigin := 0
+	contentWidth := v.InnerWidth() - v.inclusionGutterWidth()
 	for _, vline := range v.viewLines {
 		width := 0
 		for _, c := range vline.line {
 			width += c.width
 		}
-		widest = max(widest, width)
+		if label := v.rightLabel(vline.linesY, contentWidth); label != "" {
+			width += len(label) + 1
+		}
+		maxOrigin = max(maxOrigin, width-contentWidth)
 	}
 
-	contentWidth := v.InnerWidth() - v.inclusionGutterWidth()
-	newOx := min(v.ox, max(0, widest-contentWidth))
+	newOx := min(v.ox, maxOrigin)
 	if newOx != v.ox {
 		v.SetOriginX(newOx)
 

@@ -312,6 +312,21 @@ func listRow(pane int, row entry) string {
 	}
 }
 
+func branchAge(now, commitDate time.Time) string {
+	if commitDate.IsZero() {
+		return ""
+	}
+	age := max(0, now.Sub(commitDate))
+	switch {
+	case age >= 24*time.Hour:
+		return fmt.Sprintf("%dd", age/(24*time.Hour))
+	case age >= time.Hour:
+		return fmt.Sprintf("%dh", age/time.Hour)
+	default:
+		return fmt.Sprintf("%dm", age/time.Minute)
+	}
+}
+
 func authorInitials(name string) string {
 	parts := strings.Fields(name)
 	if len(parts) == 0 {
@@ -629,6 +644,14 @@ func (a *app) layout(g *gocui.Gui) error {
 }
 
 func (a *app) renderList(pane int, view *gocui.View) {
+	if pane == branchesPane {
+		now := time.Now()
+		ages := make([]string, len(a.rows[pane]))
+		for i, row := range a.rows[pane] {
+			ages[i] = branchAge(now, row.commitDate)
+		}
+		view.SetRightLabels(ages)
+	}
 	redraw := a.redrawRows[pane]
 	if redraw {
 		var list strings.Builder
@@ -738,6 +761,9 @@ func (a *app) syncLabelScroll(width int) {
 			width -= 2
 		}
 	case branchesPane:
+		if age := branchAge(time.Now(), row.commitDate); age != "" {
+			width -= len(age) + 1
+		}
 		width -= 2
 	case remoteBranchesPane:
 	case commitsPane:

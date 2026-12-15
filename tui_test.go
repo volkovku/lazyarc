@@ -870,3 +870,64 @@ func TestListColorsRenderOnScreen(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalBranchAgesStayRightAlignedDuringSearch(t *testing.T) {
+	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, Width: 80, Height: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gui.Close()
+
+	const longBranch = "users/example/" + "修理修理修理修理修理" + "/find-this-tail"
+	now := time.Now()
+	a := &app{gui: gui, pane: branchesPane, detailTitle: previewTitles[branchesPane]}
+	a.rows[branchesPane] = []entry{
+		{id: longBranch, label: longBranch, current: true, commitDate: now.Add(-25*time.Minute - 15*time.Second)},
+		{id: "hour", label: "hour", commitDate: now.Add(-90 * time.Minute)},
+		{id: "days", label: "days", commitDate: now.Add(-80 * time.Hour)},
+	}
+	a.redrawRows[branchesPane] = true
+	a.configure()
+	if err := a.layout(gui); err != nil {
+		t.Fatal(err)
+	}
+	defer a.stopLabelScroll()
+	view, err := gui.View(paneTitles[branchesPane])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.labelScroll == nil || a.labelScroll.width != view.InnerWidth()-len("*  25m") {
+		t.Fatal("long branch should scroll within the columns left of its age")
+	}
+	left, top, right, _ := view.Dimensions()
+	checkAges := func() {
+		if err := gui.ForceLayoutAndRedraw(); err != nil {
+			t.Fatal(err)
+		}
+		for i, want := range []string{" 25m", " 1h", " 3d"} {
+			var got strings.Builder
+			for x := right - len(want); x < right; x++ {
+				cell, _, _ := gocui.Screen.Get(x, top+1+i)
+				got.WriteString(cell)
+			}
+			if got.String() != want {
+				t.Errorf("right edge of row %d = %q, want %q", i, got.String(), want)
+			}
+		}
+	}
+	checkAges()
+
+	view.Search("find-this-tail", nil)
+	if _, matches := view.GetSearchStatus(); matches != 1 || view.OriginX() == 0 {
+		t.Fatal("search should find and scroll to the hidden part of the branch name")
+	}
+	checkAges()
+	var visible strings.Builder
+	for x := left + 1; x < right-len(" 25m"); x++ {
+		cell, _, _ := gocui.Screen.Get(x, top+1)
+		visible.WriteString(cell)
+	}
+	if !strings.Contains(visible.String(), "find-this-tail") {
+		t.Errorf("visible branch name after search = %q", visible.String())
+	}
+}

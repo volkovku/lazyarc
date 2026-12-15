@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func TestBranchesSeparateLocalAndRemoteRefs(t *testing.T) {
@@ -19,9 +20,11 @@ func TestBranchesSeparateLocalAndRemoteRefs(t *testing.T) {
 	fakeArc := `#!/bin/sh
 test "$*" = "branch --all -vv --json" || exit 1
 printf '%s\n' '[
-  {"name":"trunk","local":true,"current":true,"remote":"arcadia/trunk"},
-  {"name":"users/example/main","local":true},
+  {"name":"undated","local":true,"commit":{"date":""}},
+  {"name":"older","local":true,"commit":{"date":"2026-12-15T12:00:00+03:00"}},
   {"name":"arcadia/trunk"},
+  {"name":"trunk","local":true,"current":true,"remote":"arcadia/trunk","commit":{"date":"2026-12-13T10:00:00Z"}},
+  {"name":"users/example/main","local":true,"commit":{"date":"2026-12-15T10:00:00Z"}},
   {"name":"arcadia/users/example/main"}
 ]'
 `
@@ -34,12 +37,17 @@ printf '%s\n' '[
 		t.Fatal(err)
 	}
 	wantLocal := []entry{
-		{id: "trunk", label: "trunk", current: true, upstream: "arcadia/trunk"},
-		{id: "users/example/main", label: "users/example/main"},
+		{id: "trunk", label: "trunk", current: true, upstream: "arcadia/trunk", commitDate: time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)},
+		{id: "users/example/main", label: "users/example/main", commitDate: time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)},
+		{id: "older", label: "older", commitDate: time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)},
+		{id: "undated", label: "undated"},
 	}
 	wantRemote := []entry{
 		{id: "arcadia/trunk", label: "arcadia/trunk"},
 		{id: "arcadia/users/example/main", label: "arcadia/users/example/main"},
+	}
+	for i := range local {
+		local[i].commitDate = local[i].commitDate.UTC()
 	}
 	if !reflect.DeepEqual(local, wantLocal) || !reflect.DeepEqual(remote, wantRemote) {
 		t.Fatalf("local = %+v, remote = %+v", local, remote)

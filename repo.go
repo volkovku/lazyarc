@@ -34,6 +34,7 @@ type entry struct {
 	id, label, author, parent      string
 	upstream                       string
 	staged, changed                string
+	commitDate                     time.Time
 	untracked, conflicted, current bool
 }
 
@@ -156,6 +157,7 @@ func (r repository) branches(ctx context.Context) (local, remote []entry, err er
 	var branches []struct {
 		Name, Remote   string
 		Local, Current bool
+		Commit         struct{ Date string }
 	}
 	if err := r.json(ctx, &branches, "branch", "--all", "-vv", "--json"); err != nil {
 		return nil, nil, err
@@ -166,11 +168,18 @@ func (r repository) branches(ctx context.Context) (local, remote []entry, err er
 		}
 		row := entry{id: branch.Name, label: branch.Name, current: branch.Current, upstream: branch.Remote}
 		if branch.Local {
+			row.commitDate, _ = time.Parse(time.RFC3339, branch.Commit.Date)
 			local = append(local, row)
 		} else {
 			remote = append(remote, row)
 		}
 	}
+	sort.SliceStable(local, func(i, j int) bool {
+		if local[i].current != local[j].current {
+			return local[i].current
+		}
+		return local[i].commitDate.After(local[j].commitDate)
+	})
 	return local, remote, nil
 }
 
