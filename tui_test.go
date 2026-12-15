@@ -557,8 +557,8 @@ func TestMouseNavigationAndDialogs(t *testing.T) {
 		}
 		click(fileX+2, fileY+2)
 		if !check(func() error {
-			if a.pane != filesPane || a.selected[filesPane] != 4 || !a.detailFocused {
-				return errors.New("click should open the correct file from the scrolled list")
+			if a.pane != filesPane || a.selected[filesPane] != 4 || a.detailFocused || gui.CurrentView() != files {
+				return errors.New("click should select the correct file and focus the Files list")
 			}
 			a.detail = strings.Repeat("a preview line\n", 30)
 			return a.layout(gui)
@@ -567,10 +567,19 @@ func TestMouseNavigationAndDialogs(t *testing.T) {
 		}
 		click(detailX+2, detailY+2)
 		mouse(detailX+2, detailY+2, tcell.WheelDown)
-		var dialogX, dialogY int
 		if !check(func() error {
 			if !a.detailFocused || a.detailScroll != 3 {
 				return errors.New("click and wheel should focus and scroll the preview")
+			}
+			return nil
+		}) {
+			return
+		}
+		click(fileX+2, fileY+2)
+		var dialogX, dialogY int
+		if !check(func() error {
+			if a.detailFocused || gui.CurrentView() != files || a.selected[filesPane] != 4 {
+				return errors.New("clicking the selected file should return focus from the preview to Files")
 			}
 			a.openResetMenu()
 			err := a.layout(gui)

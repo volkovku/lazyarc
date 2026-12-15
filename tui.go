@@ -1080,7 +1080,7 @@ func (a *app) bindMouse() {
 				a.focusRow(pane, index)
 				if pane == commitsPane && opts.IsDoubleClick {
 					a.openCommitFiles()
-				} else {
+				} else if pane == commitFilesPane {
 					_ = a.openFilePreview()
 				}
 				return
@@ -1526,7 +1526,7 @@ q / Ctrl+C       Quit
 
 Files
   Space          Stage unstaged changes or unstage indexed file
-  Enter or click Open the selected file in the preview
+  Enter          Focus the selected file's preview
   y              Copy the file name or path
   e              Run arc add -p for the selected file
   a / u          Stage all / unstage selected file
