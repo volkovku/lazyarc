@@ -49,6 +49,8 @@ type app struct {
 	detail, detailTitle, notice string
 	cancelPreview               context.CancelFunc
 	detailScroll                int
+	deltaPath                   string
+	deltaWidth                  int
 	busy                        bool
 	promptTitle, promptBody     string
 	submit                      func(string)
@@ -130,6 +132,26 @@ func (a *app) refreshPreview() {
 	a.loadPreview(false)
 }
 
+func hasDiffPreview(pane int, row entry) bool {
+	return (pane == filesPane && !row.untracked) || pane == commitsPane || pane == stashPane || pane == commitFilesPane
+}
+
+func (a *app) toggleDelta() {
+	if a.deltaPath == "" {
+		path, err := exec.LookPath("delta")
+		if err != nil {
+			a.notice = "Delta renderer requires delta in PATH"
+			return
+		}
+		a.deltaPath, a.notice = path, "Diff renderer · delta"
+	} else {
+		a.deltaPath, a.notice = "", "Diff renderer · built-in"
+	}
+	if !a.busy && a.detailTitle == previewTitles[a.pane] && hasDiffPreview(a.pane, a.current()) {
+		a.loadPreview(true)
+	}
+}
+
 func (a *app) loadPreview(keepView bool) {
 	a.stopPreview()
 	pane, row, commit := a.pane, a.current(), a.commit
@@ -149,6 +171,14 @@ func (a *app) loadPreview(keepView bool) {
 		a.detail = "No " + strings.ToLower(paneTitles[pane])
 		return
 	}
+	hasDiff := hasDiffPreview(pane, row)
+	deltaPath, deltaWidth := a.deltaPath, 0
+	if hasDiff && deltaPath != "" {
+		if view, err := a.gui.View(detailView); err == nil {
+			deltaWidth = view.InnerWidth()
+		}
+		a.deltaWidth = deltaWidth
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancelPreview = cancel
 	if !keepView {
@@ -162,8 +192,14 @@ func (a *app) loadPreview(keepView bool) {
 			out = terminalText(err.Error())
 		} else if pane == branchesPane || pane == remoteBranchesPane {
 			out = branchGraphPreview(out)
+		} else if hasDiff && deltaPath != "" && deltaWidth > 0 && out != "" {
+			rendered, renderErr := a.repo.renderDelta(readCtx, deltaPath, deltaWidth, out)
+			if renderErr == nil {
+				out = rendered
+			} else {
+				out = terminalText(renderErr.Error()) + "\n\n" + previewText(out, true)
+			}
 		} else {
-			hasDiff := (pane == filesPane && !row.untracked) || pane == commitsPane || pane == stashPane || pane == commitFilesPane
 			out = previewText(out, hasDiff)
 		}
 		if ctx.Err() != nil {
@@ -717,6 +753,10 @@ func (a *app) layout(g *gocui.Gui) error {
 	detail, _ := g.SetView(detailView, left, 0, w-1, available-1, 0)
 	detail.Visible, detail.Title = true, a.detailTitle
 	detail.TitlePrefix, detail.FrameRunes = "[0]", roundedFrameRunes
+	if a.deltaPath != "" && a.deltaWidth != detail.InnerWidth() &&
+		a.detailTitle == previewTitles[a.pane] && a.ready() && a.current().id != "" && hasDiffPreview(a.pane, a.current()) {
+		a.loadPreview(true)
+	}
 	// shortcut: render the current diff as a buffer, stream it if large diffs make redraws slow.
 	if a.renderedDetail != a.detail {
 		detail.SetContent(a.detail)
@@ -943,7 +983,7 @@ func (a *app) footer() string {
 		if a.notice != "" {
 			first = rowText(a.notice)
 		}
-		second := "/ search · n/N matches"
+		second := "/ search · n/N matches · | diff renderer"
 		if isFilePane(a.pane) {
 			second += " · y copy"
 		}
@@ -1142,6 +1182,7 @@ func (a *app) bindDetailKeys() {
 	bind(func(*gocui.View) { a.cyclePane(-1) }, specialKey(gocui.KeyBacktab))
 	bind(func(*gocui.View) { a.help() }, runeKey('?'))
 	bind(func(*gocui.View) { a.openCopyMenu() }, runeKey('y'))
+	bind(func(*gocui.View) { a.toggleDelta() }, runeKey('|'))
 }
 
 func (a *app) bindMouse() {
@@ -1388,6 +1429,7 @@ func (a *app) bindKeys() {
 		}
 	})
 	action('r', func() { a.operate() })
+	action('|', a.toggleDelta)
 	action('f', func() {
 		if a.pane != remoteBranchesPane {
 			a.confirm("Fetch and refresh branch status?", "Fetch remote refs and check visible local branches again.", "fetch")
@@ -1613,6 +1655,7 @@ Mouse click      Select a panel, row, or menu item
 Mouse wheel      Scroll the panel under the pointer
 /, n, N          Search the current panel / next / previous match
 0                Focus the preview
+|                Switch between built-in diff colors and delta
 PgUp / PgDn      Scroll details vertically
 H / L            Scroll details horizontally
 r                Refresh

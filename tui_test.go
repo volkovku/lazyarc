@@ -819,6 +819,98 @@ func TestDiffPreviewColors(t *testing.T) {
 	}
 }
 
+func TestToggleDeltaForFilePreview(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Arc and delta fixtures use shell scripts")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	fakeArc := `#!/bin/sh
+test "$1" = diff || exit 1
+printf '%s\n' 'diff --git a/test.go b/test.go' '@@ -1 +1 @@' '-old' '+new'
+`
+	fakeDelta := `#!/bin/sh
+test "$*" = '--paging=never --true-color=always --width=52' || exit 1
+input=$(cat)
+case "$input" in
+  *Unstaged*Staged*+new*) printf '\033[38;2;1;2;3mDelta diff\033[0m\n%s\n' "$input";;
+  *) exit 1;;
+esac
+`
+	for name, script := range map[string]string{"arc": fakeArc, "delta": fakeDelta} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, PlayRecording: true, Width: 80, Height: 24, OutputMode: gocui.OutputTrue})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gui.Close()
+	a := &app{gui: gui, repo: repository{dir: dir}, pane: filesPane, detailTitle: previewTitles[filesPane]}
+	defer a.stopReads()
+	a.rows[filesPane] = []entry{{id: "test.go", label: "test.go", changed: "M", staged: "M"}}
+	a.configure()
+	if err := a.layout(gui); err != nil {
+		t.Fatal(err)
+	}
+
+	timeout := time.AfterFunc(5*time.Second, func() {
+		gui.Update(func(*gocui.Gui) error {
+			return fmt.Errorf("diff renderer did not switch: delta = %q, preview = %q", a.deltaPath, a.detail)
+		})
+	})
+	defer timeout.Stop()
+	go func() {
+		send := func(key tcell.Key, text string) {
+			gui.WaitUntilDone(gui.ReplayKeyEvent(gocui.NewTcellKeyEventWrapper(tcell.NewEventKey(key, text, tcell.ModNone))))
+		}
+		send(tcell.KeyRune, "|")
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		switchingBack := false
+		for {
+			select {
+			case <-gui.LoopExited():
+				return
+			case <-ticker.C:
+				gui.UpdateContentOnlyBackground(func(*gocui.Gui) error {
+					if switchingBack {
+						if a.deltaPath == "" && strings.HasPrefix(a.detail, "Unstaged\n\n\x1b[1m") {
+							return gocui.ErrQuit
+						}
+						return nil
+					}
+					if !strings.HasPrefix(a.detail, "\x1b[38;2;1;2;3mDelta diff") {
+						return nil
+					}
+					view, err := gui.View(detailView)
+					if err != nil {
+						return err
+					}
+					x, y, _, _ := view.Dimensions()
+					text, style, _ := gocui.Screen.Get(x+1, y+1)
+					if text != "D" {
+						return nil
+					}
+					if style.GetForeground() != tcell.NewRGBColor(1, 2, 3) {
+						return fmt.Errorf("delta color = %v, want RGB(1,2,3)", style.GetForeground())
+					}
+					switchingBack = true
+					go func() {
+						send(tcell.KeyEnter, "")
+						send(tcell.KeyRune, "|")
+					}()
+					return nil
+				})
+			}
+		}
+	}()
+	if err := gui.MainLoop(); !errors.Is(err, gocui.ErrQuit) {
+		t.Fatal(err)
+	}
+}
+
 func TestBranchGraphPreview(t *testing.T) {
 	first := "26a57cbcc43cb2c6a09b8f088760484fcea248b9"
 	second := "426bf956ad693a7ebd1595662b5854b98a44f1bf"

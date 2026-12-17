@@ -325,6 +325,20 @@ func (r repository) preview(ctx context.Context, pane int, row, commit entry) (s
 	return "", nil
 }
 
+func (r repository) renderDelta(ctx context.Context, path string, width int, diff string) (string, error) {
+	cmd := exec.CommandContext(ctx, path, "--paging=never", "--true-color=always", fmt.Sprintf("--width=%d", width))
+	cmd.Dir = r.dir
+	cmd.Stdin = strings.NewReader(terminalText(diff))
+	out, err := cmd.Output()
+	if err != nil {
+		if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) > 0 {
+			return "", fmt.Errorf("delta: %s", strings.TrimSpace(string(exit.Stderr)))
+		}
+		return "", fmt.Errorf("delta: %w", err)
+	}
+	return string(out), nil
+}
+
 func (r repository) untrackedPreview(path string) (string, error) {
 	root, err := os.OpenRoot(r.dir)
 	if err != nil {
