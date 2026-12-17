@@ -58,6 +58,9 @@ type app struct {
 	cancelRefresh               context.CancelFunc
 	cancelFilesPoll             context.CancelFunc
 	cancelCommitFiles           context.CancelFunc
+	branchCheckContext          context.Context
+	branchStatusCache           map[string]entry
+	checkingBranch              bool
 	loading                     [paneStateCount]bool
 	loadErrors                  [paneStateCount]error
 	renderedDetail              string
@@ -327,6 +330,33 @@ func branchAge(now, commitDate time.Time) string {
 	}
 }
 
+var branchSpinnerFrames = [...]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+const branchSpinnerInterval = 100 * time.Millisecond
+
+func branchRightLabel(now time.Time, row entry) (string, int) {
+	label := branchAge(now, row.commitDate)
+	width := len(label)
+	if !row.branchChecked && row.needsBranchCheck() {
+		frame := now.UnixMilli() / branchSpinnerInterval.Milliseconds() % int64(len(branchSpinnerFrames))
+		label = branchSpinnerFrames[frame] + " " + label
+		width += 2
+	}
+	if row.behind {
+		label = styled("↓", redSGR) + " " + label
+		width += 2
+	}
+	if row.ahead {
+		label = styled("↑", greenSGR) + " " + label
+		width += 2
+	}
+	if row.commitDate.IsZero() && width > 0 {
+		label = strings.TrimSuffix(label, " ")
+		width--
+	}
+	return label, width
+}
+
 func authorInitials(name string) string {
 	parts := strings.Fields(name)
 	if len(parts) == 0 {
@@ -350,6 +380,8 @@ func (a *app) stopPreview() {
 
 func (a *app) stopReads() {
 	a.stopPreview()
+	a.branchCheckContext = nil
+	a.checkingBranch = false
 	if a.cancelRefresh != nil {
 		a.cancelRefresh()
 	}
@@ -438,11 +470,69 @@ func (a *app) loadPane(ctx context.Context, pane int, poll bool) {
 			}
 			if pane == branchesPane {
 				a.updatePane(remoteBranchesPane, remotes, err, false)
+				if err == nil {
+					a.branchCheckContext = ctx
+					for i, row := range rows {
+						if cached, ok := a.branchStatusCache[row.id]; ok &&
+							cached.head == row.head && cached.upstreamHead == row.upstreamHead && cached.upstream == row.upstream {
+							rows[i].ahead, rows[i].behind, rows[i].branchChecked = cached.ahead, cached.behind, true
+						}
+					}
+				}
 			}
 			a.updatePane(pane, rows, err, poll)
 			return nil
 		})
 	}()
+}
+
+func (a *app) checkVisibleBranches(first, end int) {
+	ctx := a.branchCheckContext
+	if a.checkingBranch || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	for i := first; i < end; i++ {
+		row := a.rows[branchesPane][i]
+		if row.branchChecked || !row.needsBranchCheck() {
+			continue
+		}
+		a.checkingBranch = true
+		go a.checkBranch(ctx, i, row)
+		return
+	}
+}
+
+func (a *app) checkBranch(ctx context.Context, i int, row entry) {
+	animationCtx, stopAnimation := context.WithCancel(ctx)
+	defer stopAnimation()
+	go func() {
+		ticker := time.NewTicker(branchSpinnerInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-animationCtx.Done():
+				return
+			case <-ticker.C:
+				a.gui.UpdateBackground(func(*gocui.Gui) error { return nil })
+			}
+		}
+	}()
+	ahead, behind, err := a.repo.branchDivergence(ctx, row)
+	a.gui.UpdateBackground(func(*gocui.Gui) error {
+		if a.branchCheckContext != ctx || ctx.Err() != nil {
+			return nil
+		}
+		a.checkingBranch = false
+		row.ahead, row.behind, row.branchChecked = ahead, behind, true
+		a.rows[branchesPane][i] = row
+		if err == nil {
+			if a.branchStatusCache == nil {
+				a.branchStatusCache = make(map[string]entry)
+			}
+			a.branchStatusCache[row.id] = row
+		}
+		return nil
+	})
 }
 
 func (a *app) updatePane(pane int, rows []entry, err error, poll bool) {
@@ -547,6 +637,9 @@ func (a *app) runCommands(commands ...[]string) {
 		}
 		a.gui.Update(func(*gocui.Gui) error {
 			a.detailTitle = ""
+			if err == nil && args[0] == "fetch" {
+				clear(a.branchStatusCache)
+			}
 			if err == nil && len(args) >= 2 && args[0] == "pr" && args[1] == "create" {
 				a.detailTitle, a.detailScroll = prTitle, 0
 				a.detail = terminalText(out)
@@ -644,13 +737,17 @@ func (a *app) layout(g *gocui.Gui) error {
 }
 
 func (a *app) renderList(pane int, view *gocui.View) {
+	index := a.selected[pane]
+	lastOrigin := max(0, len(a.rows[pane])-view.InnerHeight())
+	origin := max(0, index-view.InnerHeight()+1, min(view.OriginY(), index, lastOrigin))
 	if pane == branchesPane {
+		a.checkVisibleBranches(origin, min(len(a.rows[pane]), origin+view.InnerHeight()))
 		now := time.Now()
-		ages := make([]string, len(a.rows[pane]))
+		labels := make([]string, len(a.rows[pane]))
 		for i, row := range a.rows[pane] {
-			ages[i] = branchAge(now, row.commitDate)
+			labels[i], _ = branchRightLabel(now, row)
 		}
-		view.SetRightLabels(ages)
+		view.SetRightLabels(labels)
 	}
 	redraw := a.redrawRows[pane]
 	if redraw {
@@ -667,9 +764,6 @@ func (a *app) renderList(pane int, view *gocui.View) {
 		view.SetContent(list.String())
 		a.redrawRows[pane] = false
 	}
-	index := a.selected[pane]
-	lastOrigin := max(0, len(a.rows[pane])-view.InnerHeight())
-	origin := max(0, index-view.InnerHeight()+1, min(view.OriginY(), index, lastOrigin))
 	view.SetOriginY(origin)
 	view.SetCursor(0, index-origin)
 	if !view.IsSearching() {
@@ -761,8 +855,8 @@ func (a *app) syncLabelScroll(width int) {
 			width -= 2
 		}
 	case branchesPane:
-		if age := branchAge(time.Now(), row.commitDate); age != "" {
-			width -= len(age) + 1
+		if _, labelWidth := branchRightLabel(time.Now(), row); labelWidth > 0 && labelWidth < width {
+			width -= labelWidth + 1
 		}
 		width -= 2
 	case remoteBranchesPane:
@@ -858,7 +952,7 @@ func (a *app) footer() string {
 	first := [...]string{
 		"r refresh · f fetch · p pull · P push · U arc up",
 		"Enter view · y copy · e hunks · Space stage · c commit · d delete · D reset",
-		"Space checkout · n new · d delete · o PR · ] remotes",
+		"Space checkout · n new · d delete · o PR · f refresh · ] remotes",
 		"Enter commit files · 0 focus details",
 		"space apply · g pop · d drop",
 		"Enter view patch · y copy · Esc back to commits",
@@ -1296,7 +1390,7 @@ func (a *app) bindKeys() {
 	action('r', func() { a.operate() })
 	action('f', func() {
 		if a.pane != remoteBranchesPane {
-			a.operate("fetch")
+			a.confirm("Fetch and refresh branch status?", "Fetch remote refs and check visible local branches again.", "fetch")
 			return
 		}
 		a.ask("Fetch remote branches", "Enter a branch name or a prefix such as users/login/.", true, func(name string) {
@@ -1566,7 +1660,7 @@ Stash
   g / d          Pop with index / drop
 
 Remote (from the lists)
-  f              Fetch current branch
+  f              Confirm fetch and refresh branch status
   p              Pull (fast-forward only)
   P              Push current branch
   U              Update the current PR from trunk (arc up)`

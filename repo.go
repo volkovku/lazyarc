@@ -33,9 +33,11 @@ var paneTitles = [paneStateCount]string{"Status", "Files", "Branches", "Commits"
 type entry struct {
 	id, label, author, parent      string
 	upstream                       string
+	head, upstreamHead             string
 	staged, changed                string
 	commitDate                     time.Time
 	untracked, conflicted, current bool
+	ahead, behind, branchChecked   bool
 }
 
 type statusPath struct {
@@ -157,10 +159,16 @@ func (r repository) branches(ctx context.Context) (local, remote []entry, err er
 	var branches []struct {
 		Name, Remote   string
 		Local, Current bool
-		Commit         struct{ Date string }
+		Commit         struct{ ID, Date string }
 	}
 	if err := r.json(ctx, &branches, "branch", "--all", "-vv", "--json"); err != nil {
 		return nil, nil, err
+	}
+	remoteHeads := make(map[string]string)
+	for _, branch := range branches {
+		if !branch.Local {
+			remoteHeads[branch.Name] = branch.Commit.ID
+		}
 	}
 	for _, branch := range branches {
 		if branch.Name == "" {
@@ -169,6 +177,11 @@ func (r repository) branches(ctx context.Context) (local, remote []entry, err er
 		row := entry{id: branch.Name, label: branch.Name, current: branch.Current, upstream: branch.Remote}
 		if branch.Local {
 			row.commitDate, _ = time.Parse(time.RFC3339, branch.Commit.Date)
+			upstream := branch.Remote
+			if upstream == "" {
+				upstream = "arcadia/trunk"
+			}
+			row.head, row.upstreamHead = branch.Commit.ID, remoteHeads[upstream]
 			local = append(local, row)
 		} else {
 			remote = append(remote, row)
@@ -181,6 +194,20 @@ func (r repository) branches(ctx context.Context) (local, remote []entry, err er
 		return local[i].commitDate.After(local[j].commitDate)
 	})
 	return local, remote, nil
+}
+
+func (row entry) needsBranchCheck() bool {
+	return row.head != "" && row.upstreamHead != "" && row.head != row.upstreamHead
+}
+
+func (r repository) branchDivergence(ctx context.Context, row entry) (ahead, behind bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var counts struct{ Ahead, Behind int }
+	if err := r.json(ctx, &counts, "merge-base", "--json", "--", row.head, row.upstreamHead); err != nil {
+		return false, false, err
+	}
+	return counts.Ahead > 0, row.upstream != "" && counts.Behind > 0, nil
 }
 
 func (r repository) commitFiles(ctx context.Context, commit entry) ([]entry, error) {

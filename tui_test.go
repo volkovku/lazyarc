@@ -7,14 +7,203 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/rivo/uniseg"
 	"github.com/stefanhaller/tcell/v3"
 
 	"lazyarc/pkg/gocui"
 )
+
+func TestBranchesCheckVisibleRowsInOrder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Arc fixture uses a shell script")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	fakeArc := `#!/bin/sh
+case "$1" in
+branch) printf '%s\n' '[
+  {"name":"older","local":true,"commit":{"id":"older","date":"2026-12-10T10:00:00Z"}},
+  {"name":"newer","local":true,"commit":{"id":"newer","date":"2026-12-15T10:00:00Z"}},
+  {"name":"current","local":true,"current":true,"commit":{"id":"current","date":"2026-12-01T10:00:00Z"}},
+  {"name":"arcadia/trunk","commit":{"id":"remote"}}
+]';;
+merge-base)
+  printf '%s\n' "$4" >> order
+  while [ ! -f "allow-$4" ]; do sleep 0.02; done
+  printf '%s\n' '{"ahead":1}';;
+fetch) printf '%s\n' 'fetch' >> order;;
+*) exit 1;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "arc"), []byte(fakeArc), 0700); err != nil {
+		t.Fatal(err)
+	}
+	gui, err := gocui.NewGui(gocui.NewGuiOpts{Headless: true, PlayRecording: true, Width: 80, Height: 22})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gui.Close()
+	a := &app{gui: gui, repo: repository{dir: dir}, pane: branchesPane}
+	defer a.stopReads()
+	a.loading[branchesPane] = true
+	a.configure()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a.loadPane(ctx, branchesPane, false)
+
+	wantOrder := []string{"current", "newer", "older"}
+	deadline := time.AfterFunc(5*time.Second, func() {
+		gui.Update(func(*gocui.Gui) error { return errors.New("branch checks did not finish in order") })
+	})
+	defer deadline.Stop()
+	go func() {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		next := 0
+		firstFrame := ""
+		var idleSince time.Time
+		scrolled := false
+		hidActiveRow := false
+		showedActiveRowAgain := false
+		reloaded := false
+		fetchStage := 0
+		for {
+			select {
+			case <-gui.LoopExited():
+				return
+			case <-ticker.C:
+				gui.UpdateContentOnlyBackground(func(*gocui.Gui) error {
+					rows := a.rows[branchesPane]
+					if a.loading[branchesPane] || len(rows) != len(wantOrder) {
+						return nil
+					}
+					order, err := os.ReadFile(filepath.Join(dir, "order"))
+					if errors.Is(err, os.ErrNotExist) {
+						return nil
+					}
+					if err != nil {
+						return err
+					}
+					started := strings.Fields(string(order))
+					if next == len(wantOrder) && reloaded {
+						switch fetchStage {
+						case 0:
+							if !slices.Equal(started, wantOrder) || a.checkingBranch || !rows[0].ahead || !rows[1].ahead || !rows[2].ahead {
+								return fmt.Errorf("reload lost cached status: checks = %v, rows = %+v", started, rows)
+							}
+							fetchStage++
+							gui.ReplayKeyEvent(gocui.NewTcellKeyEventWrapper(tcell.NewEventKey(tcell.KeyRune, "f", tcell.ModNone)))
+						case 1:
+							if a.busy || !slices.Equal(started, wantOrder) {
+								return errors.New("fetch started before confirmation")
+							}
+							if a.submit != nil && !a.promptInput {
+								fetchStage++
+								gui.ReplayKeyEvent(gocui.NewTcellKeyEventWrapper(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone)))
+							}
+						case 2:
+							if len(started) == len(wantOrder) || a.busy || a.checkingBranch || !rows[2].ahead {
+								return nil
+							}
+							want := []string{"current", "newer", "older", "fetch", "newer", "older"}
+							if !slices.Equal(started, want) {
+								return fmt.Errorf("checks after confirmed fetch = %v, want %v", started, want)
+							}
+							return gocui.ErrQuit
+						}
+						return nil
+					}
+					if next > 0 && !rows[next-1].ahead {
+						return nil
+					}
+					if next == len(wantOrder) {
+						reloaded = true
+						a.loading[branchesPane] = true
+						a.loadPane(ctx, branchesPane, false)
+						return nil
+					}
+					view, err := gui.View(paneTitles[branchesPane])
+					if err != nil {
+						return err
+					}
+					if next == 2 && !scrolled {
+						if len(started) != next || a.checkingBranch {
+							return fmt.Errorf("started a check below the viewport: %v", started)
+						}
+						if idleSince.IsZero() {
+							idleSince = time.Now()
+						}
+						if time.Since(idleSince) >= 2*branchSpinnerInterval {
+							scrolled = true
+							gui.UpdateBackground(func(*gocui.Gui) error {
+								a.scrollList(branchesPane, view, 1)
+								return nil
+							})
+						}
+						return nil
+					}
+					if len(started) <= next {
+						return nil
+					}
+					if next == 2 && !hidActiveRow {
+						hidActiveRow = true
+						gui.UpdateBackground(func(*gocui.Gui) error {
+							a.scrollList(branchesPane, view, -1)
+							return nil
+						})
+						return nil
+					}
+					if hidActiveRow && !showedActiveRowAgain {
+						if view.OriginY() != 0 {
+							return nil
+						}
+						if !a.checkingBranch {
+							return errors.New("scrolling canceled the in-flight comparison")
+						}
+						showedActiveRowAgain = true
+						gui.UpdateBackground(func(*gocui.Gui) error {
+							a.scrollList(branchesPane, view, 1)
+							return nil
+						})
+						return nil
+					}
+					name := wantOrder[next]
+					if len(started) != next+1 || started[next] != name || rows[next].id != name || rows[next].ahead {
+						return fmt.Errorf("check %d: order = %v, row = %+v, want pending %s", next, started, rows[next], name)
+					}
+					_, top, right, _ := view.Dimensions()
+					age := branchAge(time.Now(), rows[next].commitDate)
+					frame, _, _ := gocui.Screen.Get(right-len(age)-2, top+1+next-view.OriginY())
+					if !slices.Contains(branchSpinnerFrames[:], frame) {
+						return nil
+					}
+					if next == 0 {
+						pending, _, _ := gocui.Screen.Get(right-len(branchAge(time.Now(), rows[1].commitDate))-2, top+2)
+						if !slices.Contains(branchSpinnerFrames[:], pending) {
+							return fmt.Errorf("visible row waiting for its turn displays %q", pending)
+						}
+						if firstFrame == "" {
+							firstFrame = frame
+						}
+						if frame == firstFrame {
+							return nil
+						}
+					}
+					next++
+					return os.WriteFile(filepath.Join(dir, "allow-"+name), nil, 0600)
+				})
+			}
+		}
+	}()
+	if err := gui.MainLoop(); !errors.Is(err, gocui.ErrQuit) {
+		t.Fatal(err)
+	}
+}
 
 func TestWatchFilesRefreshesAnInactivePanel(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -891,8 +1080,8 @@ func TestLocalBranchAgesStayRightAlignedDuringSearch(t *testing.T) {
 	now := time.Now()
 	a := &app{gui: gui, pane: branchesPane, detailTitle: previewTitles[branchesPane]}
 	a.rows[branchesPane] = []entry{
-		{id: longBranch, label: longBranch, current: true, commitDate: now.Add(-25*time.Minute - 15*time.Second)},
-		{id: "hour", label: "hour", commitDate: now.Add(-90 * time.Minute)},
+		{id: longBranch, label: longBranch, current: true, commitDate: now.Add(-25*time.Minute - 15*time.Second), ahead: true, behind: true},
+		{id: "hour", label: "hour", commitDate: now.Add(-90 * time.Minute), behind: true},
 		{id: "days", label: "days", commitDate: now.Add(-80 * time.Hour)},
 	}
 	a.redrawRows[branchesPane] = true
@@ -905,7 +1094,7 @@ func TestLocalBranchAgesStayRightAlignedDuringSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.labelScroll == nil || a.labelScroll.width != view.InnerWidth()-len("*  25m") {
+	if a.labelScroll == nil || a.labelScroll.width != view.InnerWidth()-uniseg.StringWidth("*  ↑ ↓ 25m") {
 		t.Fatal("long branch should scroll within the columns left of its age")
 	}
 	left, top, right, _ := view.Dimensions()
@@ -913,11 +1102,17 @@ func TestLocalBranchAgesStayRightAlignedDuringSearch(t *testing.T) {
 		if err := gui.ForceLayoutAndRedraw(); err != nil {
 			t.Fatal(err)
 		}
-		for i, want := range []string{" 25m", " 1h", " 3d"} {
+		for i, want := range []string{" ↑ ↓ 25m", " ↓ 1h", " 3d"} {
 			var got strings.Builder
-			for x := right - len(want); x < right; x++ {
-				cell, _, _ := gocui.Screen.Get(x, top+1+i)
+			for x := right - uniseg.StringWidth(want); x < right; x++ {
+				cell, style, _ := gocui.Screen.Get(x, top+1+i)
 				got.WriteString(cell)
+				if cell == "↑" && style.GetForeground() != tcell.ColorGreen {
+					t.Errorf("row %d: push arrow color = %v", i, style.GetForeground())
+				}
+				if cell == "↓" && style.GetForeground() != tcell.ColorMaroon {
+					t.Errorf("row %d: pull arrow color = %v", i, style.GetForeground())
+				}
 			}
 			if got.String() != want {
 				t.Errorf("right edge of row %d = %q, want %q", i, got.String(), want)
@@ -932,7 +1127,7 @@ func TestLocalBranchAgesStayRightAlignedDuringSearch(t *testing.T) {
 	}
 	checkAges()
 	var visible strings.Builder
-	for x := left + 1; x < right-len(" 25m"); x++ {
+	for x := left + 1; x < right-uniseg.StringWidth(" ↑ ↓ 25m"); x++ {
 		cell, _, _ := gocui.Screen.Get(x, top+1)
 		visible.WriteString(cell)
 	}

@@ -222,7 +222,7 @@ type View struct {
 	showInclusionGutter  bool
 	inclusionGutterMarks []bool
 
-	rightLabels []string
+	rightLabels []rightLabel
 
 	// If Frame is true, a border will be drawn around the view.
 	Frame bool
@@ -1075,22 +1075,44 @@ func (v *View) Name() string {
 	return v.name
 }
 
-// SetRightLabels pins printable ASCII labels to the right of each content line.
+type rightLabel struct {
+	text  string
+	cells []cell
+	width int
+}
+
+// SetRightLabels pins single-line labels with optional ANSI colors to the right of each content line.
 // The labels stay fixed when the content scrolls horizontally.
 func (v *View) SetRightLabels(labels []string) {
 	v.writeMutex.Lock()
 	defer v.writeMutex.Unlock()
-	if !slices.Equal(v.rightLabels, labels) {
-		v.rightLabels = labels
+	if len(labels) != len(v.rightLabels) {
+		v.rightLabels = make([]rightLabel, len(labels))
+		v.needsRedraw = true
+	}
+	for i, text := range labels {
+		if v.rightLabels[i].text == text {
+			continue
+		}
+		label := rightLabel{text: text}
+		if text != "" {
+			buf := viewBuffer{ei: newEscapeInterpreter(v.outMode)}
+			buf.write(v, []byte(text))
+			label.cells = buf.lines[0].cells
+			for _, c := range label.cells {
+				label.width += c.width
+			}
+		}
+		v.rightLabels[i] = label
 		v.needsRedraw = true
 	}
 }
 
-func (v *View) rightLabel(line, width int) string {
-	if !v.Wrap && line >= 0 && line < len(v.rightLabels) && len(v.rightLabels[line]) < width {
+func (v *View) rightLabel(line, width int) rightLabel {
+	if !v.Wrap && line >= 0 && line < len(v.rightLabels) && v.rightLabels[line].width < width {
 		return v.rightLabels[line]
 	}
-	return ""
+	return rightLabel{}
 }
 
 // SetInclusionGutter shows or hides a column reserved at the left of every line, in
@@ -2149,8 +2171,8 @@ func (v *View) draw(isWindowFocused bool) {
 		vline, _ := v.viewLineAt(start + y)
 		label := v.rightLabel(vline.linesY, maxX-gutterWidth)
 		contentEnd := maxX
-		if label != "" {
-			contentEnd -= len(label) + 1
+		if label.width > 0 {
+			contentEnd -= label.width + 1
 		}
 
 		// Decide the colors used for cells past the end of vline.line:
@@ -2232,10 +2254,16 @@ func (v *View) draw(isWindowFocused bool) {
 			x += c.width
 			cellIdx++
 		}
-		if label != "" {
+		if label.width > 0 {
 			v.setCharacter(contentEnd, y, " ", 1, v.FgColor, v.BgColor, isWindowFocused, noSearchMatch, false)
-			for i := range len(label) {
-				v.setCharacter(contentEnd+1+i, y, label[i:i+1], 1, v.FgColor, v.BgColor, isWindowFocused, noSearchMatch, false)
+			x := contentEnd + 1
+			for _, c := range label.cells {
+				fg := c.fgColor
+				if fg == ColorDefault {
+					fg = v.FgColor
+				}
+				v.setCharacter(x, y, c.chr, c.width, fg, v.BgColor, isWindowFocused, noSearchMatch, false)
+				x += c.width
 			}
 		}
 	}
@@ -3116,16 +3144,16 @@ func (v *View) ScrollRight(amount int) {
 
 // scrollColumnsIntoView scrolls the view sideways if the columns from xStart up to
 // xEnd aren't all on screen. If they fit in the view without any scrolling, the view
-// goes back to the left edge; otherwise xStart ends up a third of the way across, so
-// that some of what comes before it is on screen too. Only a view that doesn't wrap
+// goes back to the left edge; otherwise xStart ends up at most a third of the way across,
+// with room for the match and some preceding content. Only a view that doesn't wrap
 // has columns off screen.
 func (v *View) scrollColumnsIntoView(pos SearchPosition) {
 	v.writeMutex.Lock()
 	defer v.writeMutex.Unlock()
 
 	width := v.InnerWidth() - v.inclusionGutterWidth()
-	if label := v.rightLabel(pos.Y, width); label != "" {
-		width -= len(label) + 1
+	if label := v.rightLabel(pos.Y, width); label.width > 0 {
+		width -= label.width + 1
 	}
 	xStart, xEnd := pos.XStart, pos.XEnd
 	if xStart >= v.ox && xEnd <= v.ox+width {
@@ -3135,7 +3163,8 @@ func (v *View) scrollColumnsIntoView(pos SearchPosition) {
 	if xEnd <= width {
 		v.SetOriginX(0)
 	} else {
-		v.SetOriginX(xStart - width/3)
+		contextWidth := min(width/3, max(0, width-(xEnd-xStart)))
+		v.SetOriginX(xStart - contextWidth)
 	}
 
 	v.clearHover()
@@ -3161,8 +3190,8 @@ func (v *View) ClampOriginXToContent() {
 		for _, c := range vline.line {
 			width += c.width
 		}
-		if label := v.rightLabel(vline.linesY, contentWidth); label != "" {
-			width += len(label) + 1
+		if label := v.rightLabel(vline.linesY, contentWidth); label.width > 0 {
+			width += label.width + 1
 		}
 		maxOrigin = max(maxOrigin, width-contentWidth)
 	}
