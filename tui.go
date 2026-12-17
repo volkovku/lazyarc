@@ -1215,8 +1215,6 @@ func (a *app) bindMouse() {
 				a.focusRow(pane, index)
 				if pane == commitsPane && opts.IsDoubleClick {
 					a.openCommitFiles()
-				} else if pane == commitFilesPane {
-					_ = a.openFilePreview()
 				}
 				return
 			}
@@ -1685,7 +1683,8 @@ Remote branches
 
 Commits
   Enter          Browse files changed by the selected commit
-  Enter or click Open the selected file in the preview
+  Click          Select a file and show its patch
+  Enter          Focus the patch preview
   y              Copy the selected file name or path
   Esc            Return from the file list to commits
 

@@ -469,23 +469,23 @@ esac
 		if !waitForPatch("deleted file.txt") {
 			return
 		}
-		checkFocus := func() bool {
+		checkFocus := func(want string) bool {
 			focused := make(chan bool, 1)
 			gui.Update(func(*gocui.Gui) error {
-				ok := a.detailFocused && gui.CurrentView().Name() == detailView
+				got := gui.CurrentView().Name()
+				ok := got == want && a.detailFocused == (want == detailView)
 				focused <- ok
 				if !ok {
-					return errors.New("opening a file should focus the selected patch")
+					return fmt.Errorf("focused view = %q, want %q (detailFocused = %v)", got, want, a.detailFocused)
 				}
 				return nil
 			})
 			return <-focused
 		}
 		send(tcell.KeyEnter, "")
-		if !checkFocus() {
+		if !checkFocus(detailView) {
 			return
 		}
-		send(tcell.KeyRune, "q")
 		coords := make(chan [2]int, 1)
 		gui.Update(func(*gocui.Gui) error {
 			files, err := gui.View(paneTitles[commitFilesPane])
@@ -506,10 +506,9 @@ esac
 			gui.ReplayMouseEvent(gocui.NewTcellMouseEventWrapper(ev))
 			gui.WaitUntilIdle()
 		}
-		if !waitForPatch("added.txt") || !checkFocus() {
+		if !waitForPatch("added.txt") || !checkFocus(paneTitles[commitFilesPane]) {
 			return
 		}
-		send(tcell.KeyEsc, "")
 		send(tcell.KeyEsc, "")
 		send(tcell.KeyRune, "q")
 	}()
