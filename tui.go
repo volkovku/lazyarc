@@ -49,6 +49,8 @@ type app struct {
 	detail, detailTitle, notice string
 	cancelPreview               context.CancelFunc
 	detailScroll                int
+	diffRendererFile            string
+	preferDelta                 bool
 	deltaPath                   string
 	deltaWidth                  int
 	busy                        bool
@@ -137,7 +139,7 @@ func hasDiffPreview(pane int, row entry) bool {
 }
 
 func (a *app) toggleDelta() {
-	if a.deltaPath == "" {
+	if !a.preferDelta {
 		path, err := exec.LookPath("delta")
 		if err != nil {
 			a.notice = "Delta renderer requires delta in PATH"
@@ -146,6 +148,10 @@ func (a *app) toggleDelta() {
 		a.deltaPath, a.notice = path, "Diff renderer · delta"
 	} else {
 		a.deltaPath, a.notice = "", "Diff renderer · built-in"
+	}
+	a.preferDelta = a.deltaPath != ""
+	if err := a.saveDiffRenderer(); err != nil {
+		a.notice += " · Could not save preference: " + err.Error()
 	}
 	if !a.busy && a.detailTitle == previewTitles[a.pane] && hasDiffPreview(a.pane, a.current()) {
 		a.loadPreview(true)

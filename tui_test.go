@@ -846,7 +846,10 @@ esac
 		t.Fatal(err)
 	}
 	defer gui.Close()
-	a := &app{gui: gui, repo: repository{dir: dir}, pane: filesPane, detailTitle: previewTitles[filesPane]}
+	a := &app{
+		gui: gui, repo: repository{dir: dir}, pane: filesPane, detailTitle: previewTitles[filesPane],
+		diffRendererFile: filepath.Join(dir, "config", "diff-renderer"),
+	}
 	defer a.stopReads()
 	a.rows[filesPane] = []entry{{id: "test.go", label: "test.go", changed: "M", staged: "M"}}
 	a.configure()
@@ -876,6 +879,11 @@ esac
 				gui.UpdateContentOnlyBackground(func(*gocui.Gui) error {
 					if switchingBack {
 						if a.deltaPath == "" && strings.HasPrefix(a.detail, "Unstaged\n\n\x1b[1m") {
+							restarted := &app{diffRendererFile: a.diffRendererFile}
+							restarted.restoreDiffRenderer()
+							if restarted.preferDelta || restarted.deltaPath != "" || restarted.notice != "" {
+								return errors.New("a new session did not restore the built-in renderer")
+							}
 							return gocui.ErrQuit
 						}
 						return nil
@@ -894,6 +902,11 @@ esac
 					}
 					if style.GetForeground() != tcell.NewRGBColor(1, 2, 3) {
 						return fmt.Errorf("delta color = %v, want RGB(1,2,3)", style.GetForeground())
+					}
+					restarted := &app{diffRendererFile: a.diffRendererFile}
+					restarted.restoreDiffRenderer()
+					if !restarted.preferDelta || restarted.deltaPath != a.deltaPath {
+						return errors.New("a new session did not restore delta")
 					}
 					switchingBack = true
 					go func() {

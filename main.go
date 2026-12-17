@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"lazyarc/pkg/gocui"
 )
@@ -37,6 +38,10 @@ func run(dir string) error {
 	defer gui.Close()
 
 	app := &app{repo: repo, gui: gui, pane: filesPane}
+	if configDir, err := os.UserConfigDir(); err == nil {
+		app.diffRendererFile = filepath.Join(configDir, "lazyarc", "diff-renderer")
+		app.restoreDiffRenderer()
+	}
 	app.configure()
 	defer app.stopLabelScroll()
 	app.refresh()
