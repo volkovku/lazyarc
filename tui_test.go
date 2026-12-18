@@ -97,7 +97,7 @@ esac
 								return fmt.Errorf("reload lost cached status: checks = %v, rows = %+v", started, rows)
 							}
 							fetchStage++
-							gui.ReplayKeyEvent(gocui.NewTcellKeyEventWrapper(tcell.NewEventKey(tcell.KeyRune, "f", tcell.ModNone)))
+							gui.ReplayKeyEvent(gocui.NewTcellKeyEventWrapper(tcell.NewEventKey(tcell.KeyRune, "а", tcell.ModNone)))
 						case 1:
 							if a.busy || !slices.Equal(started, wantOrder) {
 								return errors.New("fetch started before confirmation")
@@ -370,7 +370,7 @@ func TestHelpAndQuitKeys(t *testing.T) {
 	})
 	defer timeout.Stop()
 	go func() {
-		for _, key := range []string{"?", "q"} {
+		for _, key := range []string{",", "й"} {
 			event := gocui.NewTcellKeyEventWrapper(tcell.NewEventKey(tcell.KeyRune, key, tcell.ModNone))
 			gui.WaitUntilDone(gui.ReplayKeyEvent(event))
 		}
@@ -536,8 +536,8 @@ func TestSearchInLists(t *testing.T) {
 			a.loading[pane] = true
 			a.rows[pane] = []entry{
 				{id: "first", label: "first"},
-				{id: "second", label: strings.Repeat("directory/", 6) + "needle"},
-				{id: "third", label: "needle"},
+				{id: "second", label: strings.Repeat("directory/", 6) + "Снег"},
+				{id: "third", label: "Снег"},
 			}
 			a.redrawRows[pane] = true
 			a.configure()
@@ -571,19 +571,22 @@ func TestSearchInLists(t *testing.T) {
 					})
 					return <-done
 				}
-				send(tcell.KeyRune, "/")
-				for _, ch := range "needle" {
+				send(tcell.KeyRune, ".")
+				shifted := tcell.NewEventKeyEx(tcell.KeyRune, "С", tcell.ModShift, true, tcell.KeyC, 1)
+				gui.WaitUntilDone(gui.ReplayKeyEvent(gocui.NewTcellKeyEventWrapper(shifted)))
+				for _, ch := range "нег" {
 					send(tcell.KeyRune, string(ch))
 				}
 				send(tcell.KeyEnter, "")
 				if !check(1, "1/2", true) {
 					return
 				}
-				send(tcell.KeyRune, "n")
+				send(tcell.KeyRune, "т")
 				if !check(2, "2/2", true) {
 					return
 				}
-				send(tcell.KeyRune, "N")
+				previous := tcell.NewEventKeyEx(tcell.KeyRune, "т", tcell.ModShift, true, tcell.KeyN, 1)
+				gui.WaitUntilDone(gui.ReplayKeyEvent(gocui.NewTcellKeyEventWrapper(previous)))
 				if !check(1, "1/2", true) {
 					return
 				}
@@ -867,7 +870,7 @@ esac
 		send := func(key tcell.Key, text string) {
 			gui.WaitUntilDone(gui.ReplayKeyEvent(gocui.NewTcellKeyEventWrapper(tcell.NewEventKey(key, text, tcell.ModNone))))
 		}
-		send(tcell.KeyRune, "|")
+		send(tcell.KeyRune, "Ё")
 		ticker := time.NewTicker(10 * time.Millisecond)
 		defer ticker.Stop()
 		switchingBack := false
@@ -911,7 +914,7 @@ esac
 					switchingBack = true
 					go func() {
 						send(tcell.KeyEnter, "")
-						send(tcell.KeyRune, "|")
+						send(tcell.KeyRune, "\\")
 					}()
 					return nil
 				})
@@ -964,8 +967,8 @@ func TestResetMenuCanBeCancelledFromConfirmation(t *testing.T) {
 			event := gocui.NewTcellKeyEventWrapper(tcell.NewEventKey(key, text, tcell.ModNone))
 			gui.WaitUntilDone(gui.ReplayKeyEvent(event))
 		}
-		send(tcell.KeyRune, "D")
-		send(tcell.KeyRune, "x")
+		send(tcell.KeyRune, "В")
+		send(tcell.KeyRune, "ч")
 		confirmation := make(chan bool, 1)
 		gui.Update(func(*gocui.Gui) error {
 			ready := len(a.menu) == 0 && a.submit != nil && !a.busy

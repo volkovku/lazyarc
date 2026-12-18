@@ -64,7 +64,7 @@ func (k Key) IsSet() bool {
 // IsPrintable reports whether the key stands for a character that can be typed
 // into a text field.
 func (k Key) IsPrintable() bool {
-	return k.keyName == KeyName(tcell.KeyRune) && k.str != "" && k.mod == ModNone
+	return k.keyName == KeyName(tcell.KeyRune) && k.str != "" && k.mod&^ModShift == ModNone
 }
 
 func (k Key) Equals(otherKey Key) bool {

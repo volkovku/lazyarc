@@ -98,6 +98,8 @@ func (a *app) configure() {
 	a.gui.ShowListFooter = true
 	a.gui.SelFgColor = gocui.ColorGreen | gocui.AttrBold
 	a.gui.SelFrameColor = a.gui.SelFgColor
+	a.gui.NextSearchMatchKeys = shortcutKeys(gocui.NewKeyRune('n'))
+	a.gui.PrevSearchMatchKeys = shortcutKeys(gocui.NewKeyRune('N'))
 	a.gui.SearchEscapeKeys = nil
 	a.gui.SetOnSelectSearchResultFunc(func(view *gocui.View, index int) {
 		if view.Name() == detailView {
@@ -1155,10 +1157,9 @@ func (a *app) leaveDetail() error {
 }
 
 func (a *app) bindDetailKeys() {
-	g := a.gui
 	bind := func(action func(*gocui.View), keys ...gocui.Key) {
 		for _, key := range keys {
-			g.SetKeybinding(detailView, key, func(_ *gocui.Gui, view *gocui.View) error {
+			a.bindShortcut(detailView, key, func(_ *gocui.Gui, view *gocui.View) error {
 				action(view)
 				return nil
 			})
@@ -1179,7 +1180,7 @@ func (a *app) bindDetailKeys() {
 	bind(a.openSearch, runeKey('/'))
 
 	for _, key := range []gocui.Key{runeKey('q'), specialKey(gocui.KeyEsc), gocui.NewKeyStrMod("c", gocui.ModCtrl)} {
-		g.SetKeybinding(detailView, key, func(*gocui.Gui, *gocui.View) error { return a.leaveDetail() })
+		a.bindShortcut(detailView, key, func(*gocui.Gui, *gocui.View) error { return a.leaveDetail() })
 	}
 	for pane := range paneCount {
 		bind(func(*gocui.View) { a.focus(pane) }, runeKey(rune('1'+pane)))
@@ -1363,7 +1364,7 @@ func (a *app) bindKeys() {
 	g := a.gui
 	bind := func(key gocui.Key, handler func() error) {
 		for _, view := range paneTitles {
-			g.SetKeybinding(view, key, func(*gocui.Gui, *gocui.View) error { return handler() })
+			a.bindShortcut(view, key, func(*gocui.Gui, *gocui.View) error { return handler() })
 		}
 	}
 	action := func(key rune, handler func()) {
@@ -1381,7 +1382,7 @@ func (a *app) bindKeys() {
 	bind(gocui.NewKeyRune('q'), quit)
 	bind(gocui.NewKeyStrMod("c", gocui.ModCtrl), quit)
 	for _, key := range []gocui.Key{gocui.NewKeyRune('q'), gocui.NewKeyStrMod("c", gocui.ModCtrl)} {
-		g.SetKeybinding("small", key, func(*gocui.Gui, *gocui.View) error { return quit() })
+		a.bindShortcut("small", key, func(*gocui.Gui, *gocui.View) error { return quit() })
 	}
 
 	for pane := range paneCount {
@@ -1584,7 +1585,7 @@ func (a *app) bindKeys() {
 		return a.setFocus()
 	})
 	for _, key := range "xhcnpP" {
-		g.SetKeybinding(dialogView, gocui.NewKeyRune(key), func(*gocui.Gui, *gocui.View) error {
+		a.bindShortcut(dialogView, gocui.NewKeyRune(key), func(*gocui.Gui, *gocui.View) error {
 			for i, item := range a.menu {
 				if item.key == key {
 					return a.chooseMenuItem(i)
